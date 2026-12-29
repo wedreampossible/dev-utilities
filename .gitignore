@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+dist/
+.appimage-cache/
+.herenow/
+*.AppImage
+*.deb
