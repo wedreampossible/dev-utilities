@@ -72,22 +72,22 @@
   // Resolve live origin URLs so copy-paste commands always point to the exact hosted binaries
   const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
   const isGhPages = window.location.hostname.endsWith('github.io');
-  const ghBase = 'https://github.com/wedreampossible/dev-utilities/releases/download/v1.1.0/';
+  const ghBase = 'https://github.com/wedreampossible/dev-utilities/releases/download/v1.2.0/';
   const appImageUrl = (isHttp && !isGhPages)
-    ? new URL('./DEV-UTILITIES-1.1.0-x86_64.AppImage', window.location.href).href
-    : ghBase + 'DEV-UTILITIES-1.1.0-x86_64.AppImage';
+    ? new URL('./DEV-UTILITIES-1.2.0-x86_64.AppImage', window.location.href).href
+    : ghBase + 'DEV-UTILITIES-1.2.0-x86_64.AppImage';
   const debUrl = (isHttp && !isGhPages)
-    ? new URL('./dev-utilities_1.1.0_amd64.deb', window.location.href).href
-    : ghBase + 'dev-utilities_1.1.0_amd64.deb';
+    ? new URL('./dev-utilities_1.2.0_amd64.deb', window.location.href).href
+    : ghBase + 'dev-utilities_1.2.0_amd64.deb';
   if (isGhPages) {
-    document.querySelectorAll('a[href="./DEV-UTILITIES-1.1.0-x86_64.AppImage"]').forEach(function (a) { a.href = appImageUrl; });
-    document.querySelectorAll('a[href="./dev-utilities_1.1.0_amd64.deb"]').forEach(function (a) { a.href = debUrl; });
+    document.querySelectorAll('a[href="./DEV-UTILITIES-1.2.0-x86_64.AppImage"]').forEach(function (a) { a.href = appImageUrl; });
+    document.querySelectorAll('a[href="./dev-utilities_1.2.0_amd64.deb"]').forEach(function (a) { a.href = debUrl; });
   }
 
   if (heroDebCode) {
     heroDebCode.textContent =
       'curl -fLO ' + debUrl + '\n' +
-      'sudo apt install -y ./dev-utilities_1.1.0_amd64.deb\n' +
+      'sudo apt install -y ./dev-utilities_1.2.0_amd64.deb\n' +
       'dev-utilities';
   }
 
@@ -120,7 +120,7 @@
     const orig = copyAppImageBtn.textContent;
     copyAppImageBtn.addEventListener('click', function () {
       const cmd =
-        'curl -fLO ' + appImageUrl + ' && chmod +x DEV-UTILITIES-1.1.0-x86_64.AppImage && ./DEV-UTILITIES-1.1.0-x86_64.AppImage';
+        'curl -fLO ' + appImageUrl + ' && chmod +x DEV-UTILITIES-1.2.0-x86_64.AppImage && ./DEV-UTILITIES-1.2.0-x86_64.AppImage';
       copyText(cmd, copyAppImageBtn, orig);
     });
   }
@@ -129,7 +129,7 @@
     const orig = copyDebBtn.textContent;
     copyDebBtn.addEventListener('click', function () {
       const cmd =
-        'curl -fLO ' + debUrl + ' && sudo apt install -y ./dev-utilities_1.1.0_amd64.deb && dev-utilities';
+        'curl -fLO ' + debUrl + ' && sudo apt install -y ./dev-utilities_1.2.0_amd64.deb && dev-utilities';
       copyText(cmd, copyDebBtn, orig);
     });
   }

@@ -806,6 +806,148 @@ class DevUtilitiesSimulationSuite(unittest.TestCase):
                 win.close()
                 self.pump(20)
 
+    def test_09_process_header_sort_freeze_profiles_and_deep_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": tmp, "XDG_RUNTIME_DIR": tmp, "DEV_UTILITIES_CONFIG_DIR": tmp},
+            ):
+                win = utilities_ui.Utilities(settings=root / "profiles.json", auto=False)
+                win.resize(1120, 620)
+                win.show()
+                self.pump(30)
+
+                # 1) Verify Processes screen fit (bottom power bar auto-hidden on Processes tab)
+                win.page(7)
+                self.pump(20)
+                self.assertTrue(win.bar.isHidden())
+                self.assertTrue(win.processes_tab.btn_sigterm.isVisible())
+                self.assertTrue(win.processes_tab.btn_add_profile.isVisible())
+
+                # 2) Verify clickable category header sorting (Highest->Lowest then Lowest->Highest)
+                p_low = telemetry_models.ProcessInfo(
+                    pid=101, ppid=1, name="alpha_app", username="user", status="sleeping",
+                    cpu_percent=4.0, memory_percent=1.2, memory_rss_bytes=40 * 1024 * 1024,
+                    num_threads=2, cmdline="alpha_app", io_read_bytes_per_sec=100.0,
+                    io_write_bytes_per_sec=5000.0, net_connections=1, high_resource=False,
+                    unresponsive=False, unresponsive_reason=None,
+                )
+                p_high = telemetry_models.ProcessInfo(
+                    pid=505, ppid=1, name="zeta_render", username="user", status="running",
+                    cpu_percent=78.5, memory_percent=14.0, memory_rss_bytes=950 * 1024 * 1024,
+                    num_threads=12, cmdline="zeta_render --4k", io_read_bytes_per_sec=800000.0,
+                    io_write_bytes_per_sec=200.0, net_connections=9, high_resource=True,
+                    unresponsive=False, unresponsive_reason=None,
+                )
+                p_mid = telemetry_models.ProcessInfo(
+                    pid=250, ppid=1, name="mid_worker", username="user", status="zombie",
+                    cpu_percent=18.0, memory_percent=5.0, memory_rss_bytes=210 * 1024 * 1024,
+                    num_threads=4, cmdline="mid_worker", io_read_bytes_per_sec=4500.0,
+                    io_write_bytes_per_sec=900.0, net_connections=4, high_resource=False,
+                    unresponsive=True, unresponsive_reason="Zombie process (defunct)",
+                )
+                ptab = win.processes_tab
+                ptab.update_data([p_low, p_high, p_mid])
+
+                # Default CPU % descending: 505 -> 250 -> 101
+                self.assertEqual(ptab.table.item(0, 0).text(), "505")
+                self.assertEqual(ptab.table.item(2, 0).text(), "101")
+
+                # Click CPU % (col 4) again -> flips Lowest to Highest: 101 -> 250 -> 505
+                ptab._on_header_clicked(4)
+                self.assertEqual(ptab.table.item(0, 0).text(), "101")
+                self.assertEqual(ptab.table.item(2, 0).text(), "505")
+
+                # Click Write/s (col 8) once -> Highest to Lowest: p_low (5000) -> p_mid (900) -> p_high (200)
+                ptab._on_header_clicked(8)
+                self.assertEqual(ptab.table.item(0, 0).text(), "101")
+                self.assertEqual(ptab.table.item(2, 0).text(), "505")
+                # Click Write/s (col 8) again -> Lowest to Highest: p_high (200) -> p_mid (900) -> p_low (5000)
+                ptab._on_header_clicked(8)
+                self.assertEqual(ptab.table.item(0, 0).text(), "505")
+                self.assertEqual(ptab.table.item(2, 0).text(), "101")
+
+                # 3) Verify Studio / Gamer / Developer Freeze Profiles + process & service management + live SIGSTOP/SIGCONT
+                mgr = win.freeze_manager
+                prof_names = [p.name for p in mgr.list_profiles()]
+                self.assertEqual(prof_names[:3], ["Studio", "Gamer", "Developer"])
+
+                # Protected infrastructure must be blocked from freezing
+                ok_bad, _ = mgr.add_target("Gamer", "process", "plasmashell")
+                self.assertFalse(ok_bad)
+                ok_bad_svc, _ = mgr.add_target("Studio", "service", "pipewire.service")
+                self.assertFalse(ok_bad_svc)
+
+                # Add process via right-click helper & add/remove user service
+                ptab._add_proc_to_profile("Studio", p_high)
+                self.assertIn("Studio", mgr.profiles_containing_process("zeta_render"))
+                ok_svc, _ = mgr.add_target("Studio", "service", "custom-indexer.service", "Custom Indexer")
+                self.assertTrue(ok_svc)
+                ok_rem, _ = mgr.remove_target("Studio", "service", "custom-indexer.service")
+                self.assertTrue(ok_rem)
+
+                # Test real SIGSTOP / SIGCONT cycle on a disposable sleep child process
+                import subprocess as _sp
+                child = _sp.Popen(["/bin/sleep", "30"])
+                try:
+                    child_name = telemetry_core.psutil.Process(child.pid).name()
+                    ok_new, _ = mgr.create_profile("BenchFreeze")
+                    self.assertTrue(ok_new)
+                    ok_t, _ = mgr.add_target("BenchFreeze", "process", child_name)
+                    self.assertTrue(ok_t)
+                    ok_act, _ = mgr.activate_profile("BenchFreeze")
+                    self.assertTrue(ok_act)
+                    self.assertEqual(mgr.active_session_summary()["active_profile"], "BenchFreeze")
+                    self.assertGreaterEqual(mgr.active_session_summary()["total_frozen"], 1)
+                    self.assertEqual(telemetry_core.psutil.Process(child.pid).status().lower(), "stopped")
+                    ok_deact, _ = mgr.deactivate_all()
+                    self.assertTrue(ok_deact)
+                    self.assertNotEqual(telemetry_core.psutil.Process(child.pid).status().lower(), "stopped")
+                finally:
+                    child.terminate()
+                    child.wait(timeout=3)
+
+                # 4) Verify Deep Hardware, Fan, Thermal & Service Failure-Risk / Improvement Analyzer
+                hot_snap = telemetry_core.SystemMonitor().collect_snapshot()
+                hot_fan = telemetry_models.FanReading(group="asus", label="CPU Fan", rpm=0, hardware_label="Chassis")
+                hot_cpu = dataclasses.replace(hot_snap.cpu, temperature_c=88.0, percent=12.0, throttling_active=True)
+                failing_drv = telemetry_models.StorageDriveHealth(
+                    name="nvme9n1", device="/dev/nvme9n1", model="Test NVMe", transport="NVME", media_type="SSD",
+                    size_bytes=500 * 1024 ** 3, smart_supported=True, smart_passed=False,
+                    temperature_c=74.0, wear_percent=93.0, available_spare_percent=12.0,
+                    power_on_hours=9000, media_errors=4,
+                )
+                risk_snap = dataclasses.replace(hot_snap, cpu=hot_cpu, fans=(hot_fan,), drives=(failing_drv,))
+
+                def fake_systemctl_failed(cmd, **kw):
+                    class _R:
+                        returncode = 0
+                        stdout = "broken-backup.service loaded failed failed Nightly Backup\n" if "--user" not in cmd else ""
+                        stderr = ""
+                    return _R()
+
+                analysis = telemetry_core.analyze_system_health_and_improvements(
+                    risk_snap,
+                    processes=[p_low, p_high, p_mid],
+                    subprocess_run=fake_systemctl_failed,
+                )
+                self.assertEqual(analysis.overall_verdict, "FAILURE RISK DETECTED")
+                self.assertGreaterEqual(analysis.fail_risk_count, 3)
+                cats = {f.category for f in analysis.findings}
+                self.assertIn("Services & Processes", cats)
+                self.assertIn("Cooling & Fans", cats)
+                self.assertIn("Thermals", cats)
+                self.assertIn("Storage & SMART", cats)
+
+                win.page(8)
+                win.alerts_tab._render_deep_analysis(analysis)
+                self.pump(20)
+                self.assertGreaterEqual(win.alerts_tab.deep_table.rowCount(), 4)
+
+                win.close()
+                self.pump(20)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

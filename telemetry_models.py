@@ -507,6 +507,109 @@ class SystemDiagnosticReport:
     checks: tuple[DiagnosticCheckItem, ...]
 
 
+@dataclass(frozen=True)
+class FreezeTarget:
+    kind: str  # "process" or "service"
+    identifier: str
+    label: str = ""
+
+    def normalized_id(self) -> str:
+        return self.identifier.strip()
+
+    def display_label(self) -> str:
+        return (self.label or self.identifier).strip()
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "identifier": self.identifier,
+            "label": self.display_label(),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> Optional["FreezeTarget"]:
+        if not isinstance(raw, dict):
+            return None
+        kind = str(raw.get("kind") or "process").strip().lower()
+        if kind not in ("process", "service"):
+            kind = "process"
+        ident = str(raw.get("identifier") or "").strip()
+        if not ident:
+            return None
+        lbl = str(raw.get("label") or ident).strip()
+        return cls(kind=kind, identifier=ident, label=lbl)
+
+
+@dataclass(frozen=True)
+class FreezeProfile:
+    name: str
+    description: str
+    power_mode: str = "performance"  # "performance", "balanced", "power-saver", or "keep"
+    targets: tuple[FreezeTarget, ...] = ()
+    builtin: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "power_mode": self.power_mode,
+            "targets": [t.to_dict() for t in self.targets],
+            "builtin": self.builtin,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> Optional["FreezeProfile"]:
+        if not isinstance(raw, dict):
+            return None
+        name = " ".join(str(raw.get("name") or "").split())[:55]
+        if not name:
+            return None
+        desc = str(raw.get("description") or "").strip()[:240]
+        pm = str(raw.get("power_mode") or "performance").strip().lower()
+        if pm not in ("performance", "balanced", "power-saver", "keep"):
+            pm = "performance"
+        raw_targets = raw.get("targets")
+        parsed_targets: list[FreezeTarget] = []
+        seen: set[tuple[str, str]] = set()
+        if isinstance(raw_targets, (list, tuple)):
+            for item in raw_targets:
+                ft = FreezeTarget.from_dict(item)
+                if ft is not None:
+                    key = (ft.kind, ft.identifier.lower())
+                    if key not in seen:
+                        seen.add(key)
+                        parsed_targets.append(ft)
+        return cls(
+            name=name,
+            description=desc,
+            power_mode=pm,
+            targets=tuple(parsed_targets),
+            builtin=bool(raw.get("builtin", False)),
+        )
+
+
+@dataclass(frozen=True)
+class HealthFinding:
+    severity: str  # "FAIL_RISK", "IMPROVE", "HEALTHY"
+    category: str
+    component: str
+    observation: str
+    recommendation: str
+
+
+@dataclass(frozen=True)
+class DeepHealthAnalysis:
+    generated_at: float
+    hostname: str
+    health_score: int
+    overall_verdict: str
+    summary: str
+    fail_risk_count: int
+    improve_count: int
+    healthy_count: int
+    findings: tuple[HealthFinding, ...]
+
+
 # --- Overlay Preferences ---
 
 CORE_OVERLAY_METRICS: tuple[str, ...] = ("cpu", "ram", "gpu", "storage", "temps")

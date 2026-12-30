@@ -106,14 +106,23 @@ def _make_ai_manager(backend_override: str | None = None) -> ai_engine.AiEngineM
 
 
 def cmd_diagnostics(args: argparse.Namespace) -> int:
-    snap, _, active_alerts, pwr = _collect_live_bundle(use_cache=True)
+    snap, procs, active_alerts, pwr = _collect_live_bundle(use_cache=True)
     mgr = _make_ai_manager()
     st = mgr.detect_status()
     host_tag = "DEV-BRAIN SSH, " if st.api_url == ai_engine.SSH_BRAIN_API_URL else ""
     ollama_desc = f"{st.state} ({host_tag}{st.version or 'no version'}, default={mgr.preferences.default_model or 'none'})"
     report = telemetry_core.run_system_diagnostics(snap, active_alerts, ollama_state=ollama_desc)
+    fp_mgr = telemetry_core.FreezeProfileManager()
+    deep = telemetry_core.analyze_system_health_and_improvements(
+        snap,
+        processes=procs,
+        alerts=active_alerts,
+        ollama_state=st.state,
+        power_profile=pwr.get("profile") if isinstance(pwr, dict) else None,
+        freeze_summary=fp_mgr.active_session_summary(),
+    )
     if args.text:
-        text = telemetry_core.format_diagnostic_report_text(report, snap)
+        text = telemetry_core.format_diagnostic_report_text(report, snap, deep_analysis=deep)
         if pwr.get("profile"):
             text += f"\nLinux Power Profile: {pwr.get('profile')}  ·  Turbo Active: {'Yes' if pwr.get('turbo') else 'No'}"
         print(text)
@@ -121,6 +130,7 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
     payload = {
         "ok": True,
         "report": asdict(report),
+        "deep_analysis": asdict(deep),
         "power": pwr,
         "ai_default_model": mgr.preferences.default_model,
         "ai_state": st.state,

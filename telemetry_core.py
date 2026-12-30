@@ -2,6 +2,7 @@
 """Hardware telemetry, process intelligence, alert engine, diagnostics, and live IPC cache for DEV UTILITIES."""
 from __future__ import annotations
 
+import atexit
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, replace
 import glob
@@ -18,7 +19,7 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Optional, Sequence
 import xml.etree.ElementTree as ET
 
 import psutil
@@ -28,12 +29,16 @@ from telemetry_models import (
     AlertRecord,
     BatteryMetrics,
     CpuMetrics,
+    DeepHealthAnalysis,
     DiagnosticCheckItem,
     DiskIoMetrics,
     DiskMetrics,
     FanReading,
+    FreezeProfile,
+    FreezeTarget,
     GpuMetrics,
     GpuProcess,
+    HealthFinding,
     LatencyReading,
     MemoryMetrics,
     NetworkConnectionInfo,
@@ -987,6 +992,8 @@ def build_process_tree(
         "cpu_percent": lambda p: p.cpu_percent,
         "memory_percent": lambda p: p.memory_percent,
         "memory_rss_bytes": lambda p: p.memory_rss_bytes,
+        "io_read_bytes_per_sec": lambda p: p.io_read_bytes_per_sec if p.io_read_bytes_per_sec is not None else -1.0,
+        "io_write_bytes_per_sec": lambda p: p.io_write_bytes_per_sec if p.io_write_bytes_per_sec is not None else -1.0,
         "net_connections": lambda p: p.net_connections,
     }
     sort_key = key_map.get(sort_by, key_map["cpu_percent"])
@@ -1419,6 +1426,8 @@ def filter_and_sort_processes(
         "cpu_percent": lambda p: p.cpu_percent,
         "memory_percent": lambda p: p.memory_percent,
         "memory_rss_bytes": lambda p: p.memory_rss_bytes,
+        "io_read_bytes_per_sec": lambda p: p.io_read_bytes_per_sec if p.io_read_bytes_per_sec is not None else -1.0,
+        "io_write_bytes_per_sec": lambda p: p.io_write_bytes_per_sec if p.io_write_bytes_per_sec is not None else -1.0,
         "num_threads": lambda p: p.num_threads if p.num_threads is not None else -1,
         "net_connections": lambda p: p.net_connections,
     }
@@ -2873,6 +2882,25 @@ class SystemMonitor:
             except Exception:
                 name = f"PID {pid}"
 
+            try:
+                cur_status = str(proc.status() or "").lower()
+            except Exception:
+                cur_status = ""
+            if cur_status == "zombie":
+                try:
+                    parent_pid = proc.ppid()
+                except Exception:
+                    parent_pid = 0
+                return TerminationResult(
+                    success=False,
+                    pid=pid,
+                    signal_name=sig_name,
+                    message=(
+                        f"'{name}' (PID {pid}) has already exited (zombie/defunct) and uses 0% CPU / 0 B RAM. "
+                        f"It clears automatically when parent PID {parent_pid} reaps it or exits."
+                    ),
+                )
+
             if force:
                 proc.kill()
             else:
@@ -2924,6 +2952,48 @@ class SystemMonitor:
                 signal_name=sig_name,
                 message=f"Unexpected error terminating PID {pid}: {exc}",
             )
+
+    def toggle_freeze_pid(self, pid: int, freeze: bool = True) -> TerminationResult:
+        """Safely pause (SIGSTOP) or resume (SIGCONT) an eligible user process by PID."""
+        sig_name = "SIGSTOP" if freeze else "SIGCONT"
+        if pid <= 1:
+            return TerminationResult(False, pid, sig_name, f"Refused {sig_name} on system PID {pid}.")
+        if pid in (os.getpid(), os.getppid()):
+            return TerminationResult(False, pid, sig_name, "Refused to freeze the active DEV UTILITIES session.")
+        try:
+            proc = self._psutil.Process(pid)
+            name = proc.name()
+            cmdline = " ".join(proc.cmdline() or ())
+            uids = proc.uids() if hasattr(proc, "uids") else None
+            proc_uid = int(uids.real) if uids is not None else os.getuid()
+            if proc_uid != os.getuid():
+                return TerminationResult(
+                    False,
+                    pid,
+                    sig_name,
+                    f"'{name}' (PID {pid}) belongs to another system account and stays protected.",
+                )
+            if freeze:
+                prot, why = is_target_freeze_protected("process", name, cmdline=cmdline, pid=pid)
+                if prot:
+                    return TerminationResult(False, pid, sig_name, why)
+                if str(proc.status() or "").lower() == "zombie":
+                    return TerminationResult(False, pid, sig_name, f"'{name}' (PID {pid}) is already exited (zombie).")
+                os.kill(pid, signal.SIGSTOP)
+                return TerminationResult(
+                    True,
+                    pid,
+                    sig_name,
+                    f"Frozen '{name}' (PID {pid}) — 0% CPU while retaining memory. Right-click to resume anytime.",
+                )
+            os.kill(pid, signal.SIGCONT)
+            return TerminationResult(True, pid, sig_name, f"Resumed '{name}' (PID {pid}).")
+        except self._psutil.NoSuchProcess:
+            return TerminationResult(False, pid, sig_name, f"Process {pid} is no longer running.")
+        except (self._psutil.AccessDenied, PermissionError):
+            return TerminationResult(False, pid, sig_name, f"Permission denied sending {sig_name} to PID {pid}.")
+        except Exception as exc:
+            return TerminationResult(False, pid, sig_name, f"Could not {sig_name} PID {pid}: {exc}")
 
 
 # ============================================================================
@@ -3766,6 +3836,7 @@ def run_system_diagnostics(
 def format_diagnostic_report_text(
     report: SystemDiagnosticReport,
     snapshot: Optional[SystemSnapshot] = None,
+    deep_analysis: Optional[DeepHealthAnalysis] = None,
 ) -> str:
     """Render a plain-text diagnostic report suitable for saving or sharing."""
     ts = format_timestamp(report.generated_at)
@@ -3789,7 +3860,1157 @@ def format_diagnostic_report_text(
     for item in report.checks:
         lines.append(f"[{item.status:4s}] {item.subsystem}: {item.headline}")
         lines.append(f"       {item.details}")
+    if deep_analysis is not None:
+        lines.extend(
+            [
+                "",
+                "=" * 60,
+                f"DEEP HARDWARE, FAN, THERMAL & SERVICE ANALYSIS — SCORE {deep_analysis.health_score}/100 ({deep_analysis.overall_verdict})",
+                deep_analysis.summary,
+                "-" * 60,
+            ]
+        )
+        for f in deep_analysis.findings:
+            lines.append(f"[{f.severity:9s}] {f.category} · {f.component}")
+            lines.append(f"            Observed: {f.observation}")
+            lines.append(f"            Action:   {f.recommendation}")
     return "\n".join(lines) + "\n"
+
+
+# ============================================================================
+# User-Curated App & Service Freeze Profiles (Studio / Gamer / Developer)
+# ============================================================================
+
+PROTECTED_PROCESS_EXACT = frozenset(
+    {
+        "init",
+        "systemd",
+        "kthreadd",
+        "dbus-daemon",
+        "dbus-broker",
+        "dbus-broker-launch",
+        "pipewire",
+        "pipewire-pulse",
+        "wireplumber",
+        "pulseaudio",
+        "kwin_wayland",
+        "kwin_x11",
+        "kwin_wayland_wrapper",
+        "plasmashell",
+        "ksmserver",
+        "kded5",
+        "kded6",
+        "gnome-shell",
+        "mutter",
+        "xorg",
+        "xwayland",
+        "sddm",
+        "gdm",
+        "gdm3",
+        "lightdm",
+        "networkmanager",
+        "wpa_supplicant",
+        "polkitd",
+        "sshd",
+        "ssh-agent",
+        "gpg-agent",
+        "tailscaled",
+        "ollama",
+        "dev-utilities",
+        "utilities_ui.py",
+        "utilityctl.py",
+        "devbrain-pulse",
+        "dev-pulse",
+        "dev-center",
+        "syncthing",
+        "aria2c",
+        "smbd",
+        "nfsd",
+        "antigravity",
+        "codex",
+    }
+)
+
+PROTECTED_SUBSTRINGS: tuple[str, ...] = (
+    "xdg-desktop-portal",
+    "polkit-kde-authentication",
+    "polkit-gnome-authentication",
+    "kwalletd",
+    "gnome-keyring",
+    "dev-utilities-watch",
+    "at-spi-bus",
+    "at-spi2-registryd",
+    "dconf-service",
+    "gvfsd",
+    "kactivitymanagerd",
+    "powerdevil",
+    "org_kde_powerdevil",
+    "gnome-session",
+    "plasma_session",
+)
+
+
+def is_target_freeze_protected(
+    kind: str,
+    identifier: str,
+    *,
+    cmdline: str = "",
+    pid: Optional[int] = None,
+) -> tuple[bool, str]:
+    """Check whether a process or systemd user service is protected system/desktop infrastructure."""
+    ident = (identifier or "").strip()
+    if not ident:
+        return (True, "Empty process or service name.")
+    low = ident.lower()
+    base = Path(low.split()[0]).name
+    if pid is not None and (pid <= 2 or pid in (os.getpid(), os.getppid())):
+        return (True, "Active DEV UTILITIES or kernel PID stays protected.")
+    if base in PROTECTED_PROCESS_EXACT or low in PROTECTED_PROCESS_EXACT:
+        return (True, f"'{ident}' is core OS, desktop, audio, network, or DEV infrastructure and cannot be frozen.")
+    for sub in PROTECTED_SUBSTRINGS:
+        if sub in low or (cmdline and sub in cmdline.lower()):
+            return (True, f"'{ident}' is a protected desktop session component ({sub}).")
+    if cmdline:
+        cmd_low = cmdline.lower()
+        if "utilities_ui.py" in cmd_low or "utilities_hud.py" in cmd_low or "utilityctl.py" in cmd_low:
+            return (True, "DEV UTILITIES cannot freeze itself.")
+    if kind == "service":
+        for bad_svc in (
+            "dbus",
+            "pipewire",
+            "wireplumber",
+            "pulseaudio",
+            "plasma-",
+            "xdg-desktop-portal",
+            "gnome-session",
+            "ssh",
+            "gpg-agent",
+            "gvfs",
+            "dconf",
+            "dev-utilities",
+            "dev-pulse",
+            "devbrain-pulse",
+            "syncthing",
+        ):
+            if bad_svc in low:
+                return (True, f"Service '{ident}' is protected session/infrastructure and stays active.")
+    return (False, "Eligible user app/service — safe to freeze and auto-thaw.")
+
+
+DEFAULT_FREEZE_PROFILES: tuple[FreezeProfile, ...] = (
+    FreezeProfile(
+        name="Studio",
+        description="Audio, Video & 3D Production — freezes game launchers, chat apps & background indexers while keeping GPU/audio pipelines responsive.",
+        power_mode="performance",
+        targets=(
+            FreezeTarget("process", "steam", "Steam Client"),
+            FreezeTarget("process", "lutris", "Lutris Launcher"),
+            FreezeTarget("process", "discord", "Discord"),
+            FreezeTarget("service", "tracker-miner-fs-3.service", "GNOME File Indexer (tracker-miner-fs-3)"),
+            FreezeTarget("service", "app-org.kde.discover.notifier@autostart.service", "KDE Discover Update Notifier"),
+        ),
+        builtin=True,
+    ),
+    FreezeProfile(
+        name="Gamer",
+        description="Low-Latency Gaming — freezes heavy web browsers, code editors & background indexers to free RAM and prevent frame-time spikes.",
+        power_mode="performance",
+        targets=(
+            FreezeTarget("process", "code", "VS Code"),
+            FreezeTarget("process", "slack", "Slack"),
+            FreezeTarget("process", "thunderbird", "Thunderbird Mail"),
+            FreezeTarget("service", "tracker-miner-fs-3.service", "GNOME File Indexer (tracker-miner-fs-3)"),
+            FreezeTarget("service", "app-org.kde.discover.notifier@autostart.service", "KDE Discover Update Notifier"),
+        ),
+        builtin=True,
+    ),
+    FreezeProfile(
+        name="Developer",
+        description="Code, Builds & Local LLM Runs — freezes game launchers, media players & distractions during heavy compilation and AI inference.",
+        power_mode="performance",
+        targets=(
+            FreezeTarget("process", "steam", "Steam Client"),
+            FreezeTarget("process", "vlc", "VLC Media Player"),
+            FreezeTarget("process", "elisa", "Elisa Music Player"),
+            FreezeTarget("process", "discord", "Discord"),
+            FreezeTarget("service", "app-org.kde.discover.notifier@autostart.service", "KDE Discover Update Notifier"),
+        ),
+        builtin=True,
+    ),
+)
+
+_ATEEXIT_REGISTERED_MANAGERS: set[int] = set()
+
+
+class FreezeProfileManager:
+    """Manages Studio / Gamer / Developer & custom app/service freeze profiles with crash-safe auto-thaw."""
+
+    def __init__(
+        self,
+        config_path: Optional[Path] = None,
+        session_path: Optional[Path] = None,
+        psutil_module=psutil,
+        subprocess_run: Callable = subprocess.run,
+    ) -> None:
+        self.config_path = Path(config_path) if config_path is not None else get_config_file("freeze_profiles.json")
+        self.session_path = (
+            Path(session_path)
+            if session_path is not None
+            else (get_runtime_dir() / "freeze_profile_session.json")
+        )
+        self._psutil = psutil_module
+        self._run = subprocess_run
+        self._lock = threading.RLock()
+        self._profiles: dict[str, FreezeProfile] = {}
+        self._load_profiles()
+        self._recover_stale_session_if_needed()
+
+    def _load_profiles(self) -> None:
+        with self._lock:
+            loaded: dict[str, FreezeProfile] = {}
+            if self.config_path.is_file():
+                try:
+                    raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict) and isinstance(raw.get("profiles"), list):
+                        for entry in raw["profiles"]:
+                            fp = FreezeProfile.from_dict(entry)
+                            if fp is not None:
+                                loaded[fp.name] = fp
+                except (OSError, json.JSONDecodeError, ValueError):
+                    loaded = {}
+            if not loaded:
+                for preset in DEFAULT_FREEZE_PROFILES:
+                    loaded[preset.name] = preset
+                self._profiles = loaded
+                self._save_profiles()
+            else:
+                self._profiles = loaded
+
+    def _save_profiles(self) -> bool:
+        with self._lock:
+            payload = {
+                "version": 1,
+                "profiles": [p.to_dict() for p in self._profiles.values()],
+            }
+            return atomic_write_json(self.config_path, payload, mode=0o600)
+
+    def list_profiles(self) -> list[FreezeProfile]:
+        with self._lock:
+            order = {"Studio": 0, "Gamer": 1, "Developer": 2}
+            return sorted(
+                self._profiles.values(),
+                key=lambda p: (order.get(p.name, 99), p.name.casefold()),
+            )
+
+    def get_profile(self, name: str) -> Optional[FreezeProfile]:
+        with self._lock:
+            for k, p in self._profiles.items():
+                if k.casefold() == (name or "").strip().casefold():
+                    return p
+            return None
+
+    def create_profile(
+        self,
+        name: str,
+        description: str = "",
+        power_mode: str = "performance",
+        initial_targets: Sequence[FreezeTarget] = (),
+    ) -> tuple[bool, str]:
+        clean_name = " ".join((name or "").split())[:55]
+        if not clean_name:
+            return (False, "Enter a profile name between 1 and 55 characters.")
+        with self._lock:
+            if self.get_profile(clean_name) is not None:
+                return (False, f"A freeze profile named '{clean_name}' already exists.")
+            pm = power_mode if power_mode in ("performance", "balanced", "power-saver", "keep") else "performance"
+            desc = (description or f"Custom app & service freeze profile ({clean_name}).").strip()[:240]
+            fp = FreezeProfile(
+                name=clean_name,
+                description=desc,
+                power_mode=pm,
+                targets=tuple(initial_targets),
+                builtin=False,
+            )
+            self._profiles[clean_name] = fp
+            self._save_profiles()
+            return (True, f"Created freeze profile '{clean_name}'.")
+
+    def set_profile_power_mode(self, profile_name: str, power_mode: str) -> tuple[bool, str]:
+        pm = (power_mode or "").strip().lower()
+        if pm not in ("performance", "balanced", "power-saver", "keep"):
+            return (False, f"Unsupported power mode '{power_mode}'.")
+        with self._lock:
+            prof = self.get_profile(profile_name)
+            if prof is None:
+                return (False, f"Profile '{profile_name}' not found.")
+            updated = replace(prof, power_mode=pm)
+            self._profiles[prof.name] = updated
+            self._save_profiles()
+            return (True, f"Updated '{prof.name}' power target to {pm}.")
+
+    def delete_profile(self, name: str) -> tuple[bool, str]:
+        with self._lock:
+            prof = self.get_profile(name)
+            if prof is None:
+                return (False, f"Profile '{name}' was not found.")
+            sess = self._read_session()
+            if sess.get("active_profile") == prof.name:
+                self.deactivate_all()
+            if len(self._profiles) <= 1:
+                return (False, "Keep at least one freeze profile.")
+            del self._profiles[prof.name]
+            self._save_profiles()
+            return (True, f"Removed freeze profile '{prof.name}'.")
+
+    def reset_defaults(self) -> tuple[bool, str]:
+        with self._lock:
+            for preset in DEFAULT_FREEZE_PROFILES:
+                if preset.name not in self._profiles:
+                    self._profiles[preset.name] = preset
+            self._save_profiles()
+            return (True, "Restored Studio, Gamer, and Developer starter profiles.")
+
+    def add_target(
+        self,
+        profile_name: str,
+        kind: str,
+        identifier: str,
+        label: str = "",
+    ) -> tuple[bool, str]:
+        norm_kind = "service" if str(kind).strip().lower() == "service" else "process"
+        clean_id = str(identifier or "").strip()
+        if not clean_id:
+            return (False, "Specify a process or service name to add.")
+        prot, why = is_target_freeze_protected(norm_kind, clean_id)
+        if prot:
+            return (False, why)
+        with self._lock:
+            prof = self.get_profile(profile_name)
+            if prof is None:
+                return (False, f"Profile '{profile_name}' was not found.")
+            for existing in prof.targets:
+                if existing.kind == norm_kind and existing.identifier.lower() == clean_id.lower():
+                    return (False, f"'{clean_id}' is already in '{prof.name}'.")
+            new_target = FreezeTarget(
+                kind=norm_kind,
+                identifier=clean_id,
+                label=(label or clean_id).strip(),
+            )
+            updated = replace(prof, targets=prof.targets + (new_target,))
+            self._profiles[prof.name] = updated
+            self._save_profiles()
+            return (True, f"Added {norm_kind} '{new_target.display_label()}' to '{prof.name}' profile.")
+
+    def remove_target(self, profile_name: str, kind: str, identifier: str) -> tuple[bool, str]:
+        norm_kind = "service" if str(kind).strip().lower() == "service" else "process"
+        clean_id = str(identifier or "").strip().lower()
+        with self._lock:
+            prof = self.get_profile(profile_name)
+            if prof is None:
+                return (False, f"Profile '{profile_name}' was not found.")
+            kept = tuple(
+                t for t in prof.targets if not (t.kind == norm_kind and t.identifier.lower() == clean_id)
+            )
+            if len(kept) == len(prof.targets):
+                return (False, f"'{identifier}' was not in '{prof.name}'.")
+            self._profiles[prof.name] = replace(prof, targets=kept)
+            self._save_profiles()
+            return (True, f"Removed '{identifier}' from '{prof.name}' profile.")
+
+    def profiles_containing_process(self, proc_name: str) -> list[str]:
+        low = (proc_name or "").strip().lower()
+        if not low:
+            return []
+        with self._lock:
+            hits = []
+            for p in self.list_profiles():
+                if any(t.kind == "process" and t.identifier.lower() == low for t in p.targets):
+                    hits.append(p.name)
+            return hits
+
+    def list_user_services(self) -> list[dict]:
+        """List active systemd --user services & app scopes for profile configuration."""
+        systemctl_bin = shutil.which("systemctl") or "/usr/bin/systemctl"
+        if not os.path.isfile(systemctl_bin):
+            return []
+        try:
+            res = self._run(
+                [
+                    systemctl_bin,
+                    "--user",
+                    "--no-ask-password",
+                    "--no-pager",
+                    "list-units",
+                    "--type=service,scope",
+                    "--state=running",
+                    "--plain",
+                    "--no-legend",
+                    "--full",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2.2,
+                check=False,
+            )
+        except Exception:
+            return []
+        if res.returncode != 0:
+            return []
+        items: list[dict] = []
+        for raw_ln in (res.stdout or "").splitlines():
+            parts = raw_ln.strip().split(None, 4)
+            if len(parts) < 4:
+                continue
+            unit = parts[0]
+            if not (unit.endswith(".service") or unit.endswith(".scope")):
+                continue
+            if unit.startswith("drkonqi-coredump-"):
+                continue
+            desc = parts[4].strip() if len(parts) >= 5 else unit
+            prot, why = is_target_freeze_protected("service", unit)
+            items.append(
+                {
+                    "unit": unit,
+                    "description": desc,
+                    "protected": prot,
+                    "reason": why,
+                }
+            )
+        items.sort(key=lambda d: (bool(d["protected"]), str(d["unit"]).lower()))
+        return items
+
+    def _read_session(self) -> dict:
+        if not self.session_path.is_file():
+            return {}
+        try:
+            if self.session_path.is_symlink():
+                return {}
+            data = json.loads(self.session_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_session(self, data: dict) -> None:
+        try:
+            _validate_runtime_dir(self.session_path.parent, create=True)
+            atomic_write_json(self.session_path, data, mode=0o600)
+        except Exception:
+            pass
+
+    def _recover_stale_session_if_needed(self) -> None:
+        sess = self._read_session()
+        if not sess or not sess.get("active_profile"):
+            return
+        owner_pid = sess.get("owner_pid")
+        owner_ctime = sess.get("owner_create_time")
+        alive = False
+        if isinstance(owner_pid, int) and owner_pid > 1:
+            try:
+                p = self._psutil.Process(owner_pid)
+                if owner_ctime is None or abs(float(p.create_time()) - float(owner_ctime)) < 1.0:
+                    alive = True
+            except Exception:
+                alive = False
+        if not alive:
+            self.deactivate_all()
+
+    def active_session_summary(self) -> dict:
+        sess = self._read_session()
+        active_prof = sess.get("active_profile")
+        frozen_procs = list(sess.get("frozen_processes") or [])
+        frozen_units = list(sess.get("frozen_units") or [])
+        return {
+            "active_profile": active_prof if isinstance(active_prof, str) and active_prof else None,
+            "frozen_processes": frozen_procs,
+            "frozen_units": frozen_units,
+            "total_frozen": len(frozen_procs) + len(frozen_units),
+        }
+
+    def activate_profile(self, profile_name: str) -> tuple[bool, str]:
+        """Switch to a Freeze Profile: thaws any prior profile first, then freezes matching running apps & services."""
+        with self._lock:
+            prof = self.get_profile(profile_name)
+            if prof is None:
+                return (False, f"Freeze profile '{profile_name}' not found.")
+
+            # Always thaw previous profile session cleanly before switching
+            self.deactivate_all()
+
+            uid = os.getuid()
+            self_pid = os.getpid()
+            parent_pid = os.getppid()
+            try:
+                owner_ctime = float(self._psutil.Process(self_pid).create_time())
+            except Exception:
+                owner_ctime = time.time()
+
+            proc_rules = {
+                t.identifier.lower(): t for t in prof.targets if t.kind == "process"
+            }
+            svc_rules = [t for t in prof.targets if t.kind == "service"]
+
+            frozen_procs: list[dict] = []
+            frozen_units: list[str] = []
+            skipped_notes: list[str] = []
+
+            # 1. Freeze matching systemd --user services via cgroup freezer
+            systemctl_bin = shutil.which("systemctl") or "/usr/bin/systemctl"
+            if svc_rules and os.path.isfile(systemctl_bin):
+                for starget in svc_rules:
+                    prot, why = is_target_freeze_protected("service", starget.identifier)
+                    if prot:
+                        skipped_notes.append(why)
+                        continue
+                    try:
+                        chk = self._run(
+                            [systemctl_bin, "--user", "is-active", "--quiet", starget.identifier],
+                            capture_output=True,
+                            text=True,
+                            timeout=1.5,
+                            check=False,
+                        )
+                        if chk.returncode != 0:
+                            continue
+                        frz = self._run(
+                            [systemctl_bin, "--user", "--no-ask-password", "freeze", starget.identifier],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        if frz.returncode == 0:
+                            frozen_units.append(starget.identifier)
+                    except Exception:
+                        continue
+
+            # 2. Freeze matching running user processes via SIGSTOP
+            if proc_rules:
+                try:
+                    iterator = self._psutil.process_iter(
+                        attrs=["pid", "name", "cmdline", "uids", "status", "create_time"]
+                    )
+                except Exception:
+                    iterator = ()
+                for p in iterator:
+                    try:
+                        info = p.info
+                        pid = int(info.get("pid") or 0)
+                        if pid <= 2 or pid in (self_pid, parent_pid):
+                            continue
+                        uids = info.get("uids")
+                        p_uid = int(uids.real) if uids is not None and hasattr(uids, "real") else -1
+                        if p_uid != uid:
+                            continue
+                        st_low = str(info.get("status") or "").lower()
+                        if st_low in ("zombie", "dead"):
+                            continue
+                        pname = str(info.get("name") or "")
+                        pname_low = pname.lower()
+                        raw_cmd = info.get("cmdline") or ()
+                        cmd_str = " ".join(str(x) for x in raw_cmd) if isinstance(raw_cmd, (list, tuple)) else str(raw_cmd)
+                        exe_base = Path(raw_cmd[0]).name.lower() if (isinstance(raw_cmd, (list, tuple)) and raw_cmd) else ""
+
+                        matched_rule = proc_rules.get(pname_low) or proc_rules.get(exe_base)
+                        if matched_rule is None:
+                            continue
+                        prot, why = is_target_freeze_protected("process", pname, cmdline=cmd_str, pid=pid)
+                        if prot:
+                            skipped_notes.append(why)
+                            continue
+                        os.kill(pid, signal.SIGSTOP)
+                        frozen_procs.append(
+                            {
+                                "pid": pid,
+                                "name": pname,
+                                "create_time": float(info.get("create_time") or 0.0),
+                            }
+                        )
+                    except Exception:
+                        continue
+
+            sess_payload = {
+                "active_profile": prof.name,
+                "activated_at": time.time(),
+                "owner_pid": self_pid,
+                "owner_create_time": owner_ctime,
+                "power_mode": prof.power_mode,
+                "frozen_processes": frozen_procs,
+                "frozen_units": frozen_units,
+            }
+            self._write_session(sess_payload)
+
+            if id(self) not in _ATEEXIT_REGISTERED_MANAGERS:
+                _ATEEXIT_REGISTERED_MANAGERS.add(id(self))
+                atexit.register(self.deactivate_all)
+
+            total = len(frozen_procs) + len(frozen_units)
+            if total > 0:
+                return (
+                    True,
+                    f"Profile '{prof.name}' active — froze {len(frozen_procs)} running process(es) and "
+                    f"{len(frozen_units)} user service(s). All will thaw automatically on restore or close.",
+                )
+            return (
+                True,
+                f"Profile '{prof.name}' active — 0 configured target apps/services are currently running.",
+            )
+
+    def deactivate_all(self) -> tuple[bool, str]:
+        """Thaw all frozen user services and resume (SIGCONT) all frozen PIDs verified by create_time."""
+        with self._lock:
+            sess = self._read_session()
+            if not sess:
+                return (True, "All freeze profile apps and services are already running.")
+            prev_prof = sess.get("active_profile") or "Profile"
+            restored_procs = 0
+            restored_units = 0
+
+            for entry in reversed(list(sess.get("frozen_processes") or [])):
+                try:
+                    pid = int(entry.get("pid") or 0)
+                    saved_ct = float(entry.get("create_time") or 0.0)
+                    if pid <= 2:
+                        continue
+                    proc = self._psutil.Process(pid)
+                    if saved_ct > 0 and abs(float(proc.create_time()) - saved_ct) > 1.0:
+                        continue
+                    os.kill(pid, signal.SIGCONT)
+                    restored_procs += 1
+                except Exception:
+                    continue
+
+            systemctl_bin = shutil.which("systemctl") or "/usr/bin/systemctl"
+            if os.path.isfile(systemctl_bin):
+                for unit in reversed(list(sess.get("frozen_units") or [])):
+                    try:
+                        res = self._run(
+                            [systemctl_bin, "--user", "--no-ask-password", "thaw", str(unit)],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        if res.returncode == 0:
+                            restored_units += 1
+                    except Exception:
+                        continue
+
+            self._write_session({"active_profile": None, "frozen_processes": [], "frozen_units": []})
+            return (
+                True,
+                f"Deactivated '{prev_prof}' — resumed {restored_procs} process(es) and thawed {restored_units} service(s).",
+            )
+
+
+# ============================================================================
+# Deep Hardware, Fan, Thermal & Service Failure / Improvement Analyzer
+# ============================================================================
+
+def _probe_failed_systemd_units(
+    user_scope: bool,
+    subprocess_run: Callable = subprocess.run,
+) -> tuple[list[str], Optional[str]]:
+    systemctl_bin = shutil.which("systemctl") or "/usr/bin/systemctl"
+    if not os.path.isfile(systemctl_bin):
+        return ([], "systemctl binary not present")
+    cmd = [systemctl_bin]
+    if user_scope:
+        cmd.append("--user")
+    cmd.extend(["--no-ask-password", "--no-pager", "--plain", "--no-legend", "--failed"])
+    try:
+        res = subprocess_run(cmd, capture_output=True, text=True, timeout=1.8, check=False)
+    except Exception as exc:
+        return ([], str(exc))
+    if res.returncode != 0 and not (res.stdout or "").strip():
+        return ([], (res.stderr or "").strip()[:120] or None)
+    units: list[str] = []
+    for ln in (res.stdout or "").splitlines():
+        clean = ln.strip().lstrip("●*").strip()
+        if not clean:
+            continue
+        parts = clean.split()
+        if parts and (parts[0].endswith(".service") or "." in parts[0]):
+            units.append(parts[0])
+    return (units, None)
+
+
+def analyze_system_health_and_improvements(
+    snapshot: Optional[SystemSnapshot],
+    processes: Sequence[ProcessInfo] = (),
+    alerts: Iterable[AlertRecord] = (),
+    *,
+    ollama_state: Optional[str] = None,
+    power_profile: Optional[str] = None,
+    freeze_summary: Optional[dict] = None,
+    subprocess_run: Callable = subprocess.run,
+) -> DeepHealthAnalysis:
+    """Comprehensive failure-risk and improvement audit across Services, Fans, Thermals, Hardware & DEV UTILITIES."""
+    now = snapshot.timestamp if (snapshot is not None and snapshot.timestamp) else time.time()
+    hostname = (snapshot.system.hostname if snapshot is not None else None) or platform.node() or "Unknown"
+    if snapshot is None:
+        return DeepHealthAnalysis(
+            generated_at=now,
+            hostname=hostname,
+            health_score=100,
+            overall_verdict="INITIALIZING",
+            summary="Waiting for initial live telemetry snapshot to analyze hardware, fans, thermals, and services.",
+            fail_risk_count=0,
+            improve_count=0,
+            healthy_count=0,
+            findings=(),
+        )
+
+    findings: list[HealthFinding] = []
+    cpu = snapshot.cpu
+    gpu = snapshot.gpu
+
+    # 1. SERVICES & PROCESS ANOMALY AUDIT (systemd system + user failed units, zombies, stuck I/O)
+    sys_failed, _ = _probe_failed_systemd_units(user_scope=False, subprocess_run=subprocess_run)
+    usr_failed, _ = _probe_failed_systemd_units(user_scope=True, subprocess_run=subprocess_run)
+
+    if sys_failed:
+        sample_u = ", ".join(sys_failed[:4])
+        findings.append(
+            HealthFinding(
+                severity="FAIL_RISK",
+                category="Services & Processes",
+                component=f"System Services ({len(sys_failed)} failed)",
+                observation=f"Failed system service unit(s): {sample_u}",
+                recommendation=f"Inspect logs with 'journalctl -u {sys_failed[0]} -n 40' and restart or disable broken daemons.",
+            )
+        )
+    if usr_failed:
+        sample_u = ", ".join(usr_failed[:4])
+        findings.append(
+            HealthFinding(
+                severity="IMPROVE",
+                category="Services & Processes",
+                component=f"User Services ({len(usr_failed)} failed)",
+                observation=f"Failed desktop user service(s): {sample_u}",
+                recommendation=f"Check 'systemctl --user status {usr_failed[0]}' or run 'systemctl --user reset-failed'.",
+            )
+        )
+
+    by_pid = {p.pid: p for p in processes}
+    zombies = [p for p in processes if p.status.lower() == "zombie"]
+    stuck_io = [p for p in processes if p.status.lower() == "disk-sleep" and p.unresponsive]
+    heavy_bg = sorted(
+        [p for p in processes if p.cpu_percent >= 70.0 and p.pid != os.getpid()],
+        key=lambda p: p.cpu_percent,
+        reverse=True,
+    )
+
+    if zombies:
+        z0 = zombies[0]
+        parent = by_pid.get(z0.ppid)
+        p_desc = f"{parent.name} (PID {z0.ppid})" if parent is not None else f"PPID {z0.ppid}"
+        findings.append(
+            HealthFinding(
+                severity="IMPROVE",
+                category="Services & Processes",
+                component=f"Zombie Process Table ({len(zombies)} defunct)",
+                observation=f"Exited process '{z0.name}' (PID {z0.pid}) has not been reaped by parent {p_desc}.",
+                recommendation=f"Uses 0% CPU/RAM, but restarting parent {p_desc} clears un-reaped zombie entries.",
+            )
+        )
+    if stuck_io:
+        s0 = stuck_io[0]
+        findings.append(
+            HealthFinding(
+                severity="FAIL_RISK",
+                category="Services & Processes",
+                component=f"Uninterruptible I/O Stall ({s0.name})",
+                observation=f"'{s0.name}' (PID {s0.pid}) is stuck in kernel disk-sleep (D-state).",
+                recommendation="Check NVMe/SATA cables, SMART media errors, or stale network (NFS/SMB) mounts.",
+            )
+        )
+    if heavy_bg:
+        h0 = heavy_bg[0]
+        findings.append(
+            HealthFinding(
+                severity="IMPROVE",
+                category="Services & Processes",
+                component=f"High CPU Consumer ({h0.name})",
+                observation=f"'{h0.name}' (PID {h0.pid}) is sustaining {h0.cpu_percent:.1f}% CPU ({format_bytes(h0.memory_rss_bytes)} RSS).",
+                recommendation="Right-click in Processes tab to inspect, terminate, or add it to a Freeze Profile.",
+            )
+        )
+    if not sys_failed and not usr_failed and not zombies and not stuck_io:
+        findings.append(
+            HealthFinding(
+                severity="HEALTHY",
+                category="Services & Processes",
+                component="Systemd & Process Table",
+                observation=f"0 failed systemd services, 0 stuck I/O tasks, {len(processes)} active processes healthy.",
+                recommendation="No service intervention needed.",
+            )
+        )
+
+    # 2. COOLING FANS & BEARING / AIRFLOW FAILURE ANALYSIS
+    max_core_temp = max(
+        [t for t in (cpu.temperature_c, gpu.temperature_c if gpu.available else None) if t is not None],
+        default=None,
+    )
+    if snapshot.fans:
+        rpms = [f.rpm for f in snapshot.fans]
+        max_rpm = max(rpms)
+        zero_fans = [f for f in snapshot.fans if f.rpm <= 0]
+        spinning_fans = [f for f in snapshot.fans if f.rpm > 0]
+
+        if zero_fans and max_core_temp is not None and max_core_temp >= 68.0:
+            zf = zero_fans[0]
+            findings.append(
+                HealthFinding(
+                    severity="FAIL_RISK",
+                    category="Cooling & Fans",
+                    component=f"{zf.group} · {zf.label}",
+                    observation=f"Reports 0 RPM while system temperature is {max_core_temp:.0f} °C.",
+                    recommendation="Inspect fan for seized bearing, disconnected PWM cable, or failed fan controller.",
+                )
+            )
+        elif spinning_fans and zero_fans and max_rpm >= 3400 and (max_core_temp or 0.0) >= 62.0:
+            zf = zero_fans[0]
+            findings.append(
+                HealthFinding(
+                    severity="IMPROVE",
+                    category="Cooling & Fans",
+                    component=f"Fan Asymmetry ({zf.label})",
+                    observation=f"Primary fan is at {max_rpm:,} RPM while '{zf.label}' is at 0 RPM ({max_core_temp:.0f} °C).",
+                    recommendation="Verify whether secondary fan has a higher zero-RPM threshold or needs cleaning.",
+                )
+            )
+        elif max_rpm >= 5000 and (cpu.percent or 0.0) < 30.0 and ((gpu.utilization_percent or 0.0) < 30.0):
+            findings.append(
+                HealthFinding(
+                    severity="IMPROVE",
+                    category="Cooling & Fans",
+                    component="High Idle Fan Effort",
+                    observation=f"Fans running at {max_rpm:,} RPM despite light CPU/GPU load (<30%).",
+                    recommendation="Clean intake dust filters / heatsink fins or check BIOS fan curve.",
+                )
+            )
+        else:
+            findings.append(
+                HealthFinding(
+                    severity="HEALTHY",
+                    category="Cooling & Fans",
+                    component=f"{len(snapshot.fans)} Hardware Fan(s)",
+                    observation=f"Active cooling nominal ({min(rpms):,}–{max_rpm:,} RPM across {len(snapshot.fans)} sensor(s)).",
+                    recommendation="Fan operation and airflow response look healthy.",
+                )
+            )
+    else:
+        sev = "IMPROVE" if (max_core_temp is not None and max_core_temp >= 78.0) else "HEALTHY"
+        findings.append(
+            HealthFinding(
+                severity=sev,
+                category="Cooling & Fans",
+                component="Fan Tachometer Visibility",
+                observation="No Linux hwmon fan RPM tachometers exposed (common on EC-managed laptops & passive mini-PCs).",
+                recommendation="Monitor CPU/GPU thermal headroom below; install vendor EC sensor module if desktop motherboard.",
+            )
+        )
+
+    # 3. TEMPERATURES & THERMAL HEADROOM / PASTE DEGRADATION AUDIT
+    if cpu.throttling_active is True:
+        findings.append(
+            HealthFinding(
+                severity="FAIL_RISK",
+                category="Thermals",
+                component="CPU Thermal Throttling",
+                observation=f"Active CPU thermal throttling ({format_temp(cpu.temperature_c)} · {cpu.throttle_status or 'throttled'}).",
+                recommendation="Inspect CPU heatsink mounting pressure, dried thermal paste, or blocked exhaust vents.",
+            )
+        )
+    elif cpu.temperature_c is not None:
+        if cpu.temperature_c >= 86.0:
+            findings.append(
+                HealthFinding(
+                    severity="FAIL_RISK",
+                    category="Thermals",
+                    component="CPU Package Temperature",
+                    observation=f"CPU temperature is {cpu.temperature_c:.1f} °C (approaching thermal junction limit).",
+                    recommendation="Improve chassis airflow, clean cooler fins, or repaste CPU thermal interface.",
+                )
+            )
+        elif cpu.temperature_c >= 75.0 and (cpu.percent or 0.0) < 18.0:
+            findings.append(
+                HealthFinding(
+                    severity="IMPROVE",
+                    category="Thermals",
+                    component="Elevated Idle CPU Temp",
+                    observation=f"CPU is at {cpu.temperature_c:.1f} °C with only {format_percent(cpu.percent)} load.",
+                    recommendation="High idle temperature often indicates aging thermal paste or restricted intake airflow.",
+                )
+            )
+        else:
+            findings.append(
+                HealthFinding(
+                    severity="HEALTHY",
+                    category="Thermals",
+                    component="CPU Thermal Margin",
+                    observation=f"CPU at {cpu.temperature_c:.1f} °C under {format_percent(cpu.percent)} load ({format_power(cpu.power_watts)}).",
+                    recommendation="CPU thermal headroom is healthy.",
+                )
+            )
+
+    if gpu.available:
+        if gpu.thermal_throttling is True:
+            findings.append(
+                HealthFinding(
+                    severity="FAIL_RISK",
+                    category="Thermals",
+                    component=f"GPU Thermal Slowdown ({gpu.name or 'GPU'})",
+                    observation=f"Driver reports active GPU thermal slowdown at {format_temp(gpu.temperature_c)}.",
+                    recommendation="Clear GPU shroud/heatsink dust and ensure unobstructed case intake airflow.",
+                )
+            )
+        elif gpu.temperature_c is not None and gpu.temperature_c >= 83.0:
+            findings.append(
+                HealthFinding(
+                    severity="IMPROVE",
+                    category="Thermals",
+                    component=f"GPU Temperature ({gpu.name or 'GPU'})",
+                    observation=f"GPU running warm at {gpu.temperature_c:.1f} °C ({format_power(gpu.power_draw_watts, gpu.power_limit_watts)}).",
+                    recommendation="Increase GPU/case fan curve or clean GPU cooler fins.",
+                )
+            )
+        else:
+            findings.append(
+                HealthFinding(
+                    severity="HEALTHY",
+                    category="Thermals",
+                    component=gpu.name or "GPU Accelerator",
+                    observation=f"GPU at {format_temp(gpu.temperature_c)} · Load {format_percent(gpu.utilization_percent, 0)} · Zero thermal slowdown.",
+                    recommendation="GPU cooling and clock stability are nominal.",
+                )
+            )
+
+    for sensor in snapshot.temperatures:
+        if sensor.critical_c and sensor.critical_c > 0:
+            margin = sensor.critical_c - sensor.current_c
+            if margin <= 10.0:
+                findings.append(
+                    HealthFinding(
+                        severity="FAIL_RISK",
+                        category="Thermals",
+                        component=f"{sensor.category} · {sensor.label}",
+                        observation=f"{sensor.current_c:.1f} °C is within {margin:.1f} °C of critical limit ({sensor.critical_c:.0f} °C).",
+                        recommendation="Reduce sustained thermal load and check cooling around this component immediately.",
+                    )
+                )
+
+    # 4. STORAGE SMART WEAR, MEDIA ERRORS & HARDWARE LONGEVITY
+    drive_issue_found = False
+    for drv in snapshot.drives:
+        if drv.smart_passed is False:
+            drive_issue_found = True
+            findings.append(
+                HealthFinding(
+                    severity="FAIL_RISK",
+                    category="Storage & SMART",
+                    component=f"{drv.name} ({drv.model or 'Drive'})",
+                    observation="SMART self-assessment reports FAILED — imminent drive failure risk!",
+                    recommendation="Back up critical data on this drive immediately and schedule replacement.",
+                )
+            )
+        if drv.media_errors is not None and drv.media_errors > 0:
+            drive_issue_found = True
+            findings.append(
+                HealthFinding(
+                    severity="FAIL_RISK",
+                    category="Storage & SMART",
+                    component=f"{drv.name} Media Integrity",
+                    observation=f"SMART logged {drv.media_errors} unrecovered media/data integrity error(s).",
+                    recommendation="Verify backups and run 'smartctl -x /dev/" + drv.name + "' to monitor error growth.",
+                )
+            )
+        if drv.wear_percent is not None and drv.wear_percent >= 70.0:
+            drive_issue_found = True
+            sev = "FAIL_RISK" if drv.wear_percent >= 90.0 else "IMPROVE"
+            findings.append(
+                HealthFinding(
+                    severity=sev,
+                    category="Storage & SMART",
+                    component=f"{drv.name} Flash Wear",
+                    observation=f"SSD/NVMe lifetime wear is at {drv.wear_percent:.0f}% (spare: {format_percent(drv.available_spare_percent, 0)}).",
+                    recommendation="Plan replacement before reaching 100% rated TBW wear; keep verified backups.",
+                )
+            )
+        if drv.temperature_c is not None and drv.temperature_c >= 63.0:
+            drive_issue_found = True
+            sev = "FAIL_RISK" if drv.temperature_c >= 72.0 else "IMPROVE"
+            findings.append(
+                HealthFinding(
+                    severity=sev,
+                    category="Storage & SMART",
+                    component=f"{drv.name} NVMe Temp",
+                    observation=f"Drive controller reached {drv.temperature_c:.0f} °C (NVMe throttles near 70–75 °C).",
+                    recommendation="Add or reseat M.2 thermal pad / heatsink over the NVMe controller.",
+                )
+            )
+
+    for vol in snapshot.disks:
+        if vol.total_bytes < 512 * 1024 * 1024 and vol.mountpoint != "/":
+            continue
+        if vol.percent >= 80.0:
+            drive_issue_found = True
+            sev = "FAIL_RISK" if vol.percent >= 92.0 else "IMPROVE"
+            findings.append(
+                HealthFinding(
+                    severity=sev,
+                    category="Storage & SMART",
+                    component=f"Volume {vol.mountpoint} Capacity",
+                    observation=f"Filesystem {vol.mountpoint} is {vol.percent:.1f}% full ({format_bytes_gb(vol.free_bytes)} free).",
+                    recommendation="Keep >=15–20% free on SSDs/NVMe so TRIM and wear-leveling prevent write slowdowns.",
+                )
+            )
+
+    if not drive_issue_found:
+        findings.append(
+            HealthFinding(
+                severity="HEALTHY",
+                category="Storage & SMART",
+                component=f"{len(snapshot.drives) or len(snapshot.disks)} Storage Device(s)",
+                observation="SMART health, flash wear, media error counters, drive temps & free capacity are all nominal.",
+                recommendation="No storage maintenance required.",
+            )
+        )
+
+    # 5. BATTERY WEAR, MEMORY/SWAP PRESSURE & POWER DELIVERY
+    if snapshot.battery.available and snapshot.battery.health_percent is not None:
+        bh = snapshot.battery.health_percent
+        if bh < 68.0:
+            findings.append(
+                HealthFinding(
+                    severity="FAIL_RISK",
+                    category="CPU & Power",
+                    component="Battery Cell Degradation",
+                    observation=f"Full-charge capacity is {bh:.1f}% of factory design Wh.",
+                    recommendation="Battery shows heavy wear; consider battery service if unplugged runtime drops sharply.",
+                )
+            )
+        elif bh < 82.0:
+            findings.append(
+                HealthFinding(
+                    severity="IMPROVE",
+                    category="CPU & Power",
+                    component="Battery Capacity Wear",
+                    observation=f"Battery health is {bh:.1f}% of original design capacity.",
+                    recommendation="Use an 80% charge-limit threshold when plugged into AC to slow further cell aging.",
+                )
+            )
+        else:
+            findings.append(
+                HealthFinding(
+                    severity="HEALTHY",
+                    category="CPU & Power",
+                    component="Battery Health",
+                    observation=f"Battery cell health is {bh:.1f}% ({format_percent(snapshot.battery.percent, 0)} charged).",
+                    recommendation="Battery longevity is in great shape.",
+                )
+            )
+
+    if snapshot.memory is not None and snapshot.memory.percent >= 85.0:
+        sev = "FAIL_RISK" if snapshot.memory.percent >= 94.0 else "IMPROVE"
+        findings.append(
+            HealthFinding(
+                severity=sev,
+                category="Memory & GPU",
+                component="System RAM Pressure",
+                observation=f"RAM is {snapshot.memory.percent:.1f}% utilized ({format_bytes_gb(snapshot.memory.available_bytes)} available).",
+                recommendation="Activate Gamer/Developer/Studio Freeze Profile or close high-RSS apps in Processes.",
+            )
+        )
+    elif snapshot.swap and snapshot.swap.available and (snapshot.swap.percent or 0.0) >= 45.0:
+        findings.append(
+            HealthFinding(
+                severity="IMPROVE",
+                category="Memory & GPU",
+                component="Swap Thrashing Check",
+                observation=f"Swap usage is {snapshot.swap.percent:.0f}% ({format_bytes_gb(snapshot.swap.used_bytes)}).",
+                recommendation="High swap utilization can add latency; review top RSS processes in the Processes tab.",
+            )
+        )
+
+    # 6. DEV UTILITIES SELF-HEALTH & CAPABILITY AUDIT
+    util_gaps: list[str] = []
+    if cpu.power_watts is None:
+        util_gaps.append("CPU RAPL wattage locked (install .deb or udev chmod 0444 rule)")
+    if not shutil.which("powerprofilesctl") and not os.path.isfile("/usr/bin/powerprofilesctl"):
+        util_gaps.append("power-profiles-daemon not installed")
+    if any(drv.permission_required for drv in snapshot.drives):
+        util_gaps.append("SMART details limited for non-root user")
+    if power_profile == "power-saver" and (snapshot.battery.power_plugged is not False):
+        util_gaps.append("System is on Eco/power-saver mode while on AC power (caps CPU boost clocks)")
+
+    active_fp = (freeze_summary or {}).get("active_profile") if isinstance(freeze_summary, dict) else None
+    fp_note = (
+        f"Active Freeze Profile: {active_fp} ({freeze_summary.get('total_frozen', 0)} frozen)"
+        if active_fp
+        else "Freeze Profiles ready (Studio / Gamer / Developer)"
+    )
+    ai_note = f"Ollama: {(ollama_state or 'optional').upper()}"
+
+    if util_gaps:
+        findings.append(
+            HealthFinding(
+                severity="IMPROVE",
+                category="DEV UTILITIES",
+                component="Utility & Host Capabilities",
+                observation="; ".join(util_gaps) + f" · {fp_note} · {ai_note}",
+                recommendation="Switch to Performance on Overview when plugged in, or install recommended system helpers.",
+            )
+        )
+    else:
+        findings.append(
+            HealthFinding(
+                severity="HEALTHY",
+                category="DEV UTILITIES",
+                component="Utility Engine & Sensors",
+                observation=f"All telemetry collectors, RAPL power, SMART, power profiles & {fp_note} operational ({ai_note}).",
+                recommendation="DEV UTILITIES is running at 100% capability on this machine.",
+            )
+        )
+
+    # Sort findings: FAIL_RISK first, IMPROVE second, HEALTHY last
+    sev_rank = {"FAIL_RISK": 0, "IMPROVE": 1, "HEALTHY": 2}
+    findings.sort(key=lambda f: (sev_rank.get(f.severity, 9), f.category))
+
+    fail_cnt = sum(1 for f in findings if f.severity == "FAIL_RISK")
+    imp_cnt = sum(1 for f in findings if f.severity == "IMPROVE")
+    ok_cnt = sum(1 for f in findings if f.severity == "HEALTHY")
+
+    score = max(15, min(100, 100 - (fail_cnt * 24) - (imp_cnt * 8)))
+    if fail_cnt > 0:
+        verdict = "FAILURE RISK DETECTED"
+        summary = (
+            f"Health Score {score}/100 — {fail_cnt} failure/critical risk sign(s), "
+            f"{imp_cnt} improvement opportunity(s), and {ok_cnt} healthy subsystem(s)."
+        )
+    elif imp_cnt > 0:
+        verdict = "IMPROVEMENT SUGGESTED"
+        summary = (
+            f"Health Score {score}/100 — No imminent hardware failure signs; "
+            f"{imp_cnt} optimization/maintenance improvement(s) identified ({ok_cnt} subsystems optimal)."
+        )
+    else:
+        verdict = "OPTIMAL"
+        summary = (
+            f"Health Score {score}/100 — All {ok_cnt} audited hardware, fan, thermal, service & utility checks are optimal."
+        )
+
+    return DeepHealthAnalysis(
+        generated_at=now,
+        hostname=hostname,
+        health_score=score,
+        overall_verdict=verdict,
+        summary=summary,
+        fail_risk_count=fail_cnt,
+        improve_count=imp_cnt,
+        healthy_count=ok_cnt,
+        findings=tuple(findings),
+    )
 
 
 # ============================================================================
@@ -3917,6 +5138,11 @@ __all__ = [
     "TelemetryHistory",
     "run_system_diagnostics",
     "format_diagnostic_report_text",
+    "PROTECTED_PROCESS_EXACT",
+    "is_target_freeze_protected",
+    "DEFAULT_FREEZE_PROFILES",
+    "FreezeProfileManager",
+    "analyze_system_health_and_improvements",
     "write_live_telemetry_cache",
     "read_live_telemetry_cache",
 ]

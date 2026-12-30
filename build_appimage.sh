@@ -5,7 +5,7 @@ set -euo pipefail
 umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.2.0}"
 if [ -d "${SCRIPT_DIR}/releases/20261229-1" ]; then
   DEFAULT_SRC="${SCRIPT_DIR}/releases/20261229-1"
 else
@@ -145,7 +145,7 @@ case "$action" in
     exec "$PY" -B "${HERE}/usr/app/utilities_hud.py" "$@"
     ;;
   --version|-V)
-    printf 'DEV UTILITIES 1.1.0 (Universal x86_64 AppImage)\n'
+    printf 'DEV UTILITIES 1.2.0 (Universal x86_64 AppImage)\n'
     exit 0
     ;;
   --help|-h)
@@ -186,7 +186,7 @@ Terminal=false
 Categories=System;Monitor;Utility;
 Keywords=GPU;RTX;Radeon;Intel;eGPU;CPU;RAM;NVMe;SMART;Network;Overlay;Ollama;Diagnostics;
 StartupNotify=true
-X-AppImage-Version=1.1.0
+X-AppImage-Version=1.2.0
 EOF
 chmod 0644 "${APPDIR}/dev-utilities.desktop"
 cp "${APPDIR}/dev-utilities.desktop" "${APPDIR}/usr/share/applications/dev-utilities.desktop"

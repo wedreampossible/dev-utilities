@@ -12,8 +12,9 @@ import threading
 import time
 from typing import Callable, Iterable, Optional, Sequence
 
-from PyQt6.QtCore import QFileSystemWatcher, QPointF, QRectF, Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtCore import QFileSystemWatcher, QPoint, QPointF, QRectF, Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import (
+    QAction,
     QBrush,
     QColor,
     QDesktopServices,
@@ -25,6 +26,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -33,8 +35,10 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -1755,40 +1759,67 @@ class NetworkTab(QWidget):
 class ProcessesTab(QWidget):
     """Flicker-free process manager with tree view, per-PID sparklines, and safe SIGTERM/SIGKILL."""
 
+    COLUMN_SPECS: tuple[tuple[str, str], ...] = (
+        ("PID", "pid"),
+        ("Process", "name"),
+        ("User", "username"),
+        ("State", "status"),
+        ("CPU %", "cpu_percent"),
+        ("RAM %", "memory_percent"),
+        ("RSS", "memory_rss_bytes"),
+        ("Read/s", "io_read_bytes_per_sec"),
+        ("Write/s", "io_write_bytes_per_sec"),
+        ("Sockets", "net_connections"),
+    )
+
     SORT_OPTIONS: tuple[tuple[str, str], ...] = (
         ("CPU %", "cpu_percent"),
         ("RAM %", "memory_percent"),
         ("RSS", "memory_rss_bytes"),
-        ("PID", "pid"),
-        ("Name", "name"),
+        ("Read/s", "io_read_bytes_per_sec"),
+        ("Write/s", "io_write_bytes_per_sec"),
         ("Sockets", "net_connections"),
+        ("PID", "pid"),
+        ("Process", "name"),
+        ("User", "username"),
+        ("State", "status"),
     )
 
     def __init__(
         self,
         terminate_fn: Optional[Callable[[int, bool], object]] = None,
         process_history: Optional[object] = None,
+        freeze_pid_fn: Optional[Callable[[int, bool], object]] = None,
+        freeze_manager: Optional[object] = None,
+        on_profiles_changed: Optional[Callable[[Optional[str]], None]] = None,
+        on_open_profiles_tab: Optional[Callable[[Optional[str]], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.colors: dict[str, str] = DARK
         self.terminate_fn = terminate_fn
+        self.freeze_pid_fn = freeze_pid_fn
+        self.freeze_manager = freeze_manager
+        self.on_profiles_changed = on_profiles_changed
+        self.on_open_profiles_tab = on_open_profiles_tab
         self._process_history = process_history
         self._all_processes: list[ProcessInfo] = []
         self._by_pid: dict[int, ProcessInfo] = {}
         self._inspector_tone = "muted"
+        self._sort_col: int = 4  # CPU %
+        self._sort_desc: bool = True  # Highest -> Lowest by default
 
         root = QVBoxLayout(self)
         root.setContentsMargins(2, 2, 2, 2)
-        root.setSpacing(10)
+        root.setSpacing(7)
 
-        # Filter bar card
-        bar_card, bar_lay = _make_card(margin=11, spacing=8)
+        # Filter bar card (compact so entire screen fits cleanly above taskbar)
+        bar_card, bar_lay = _make_card(margin=8, spacing=6)
         bar_row = QHBoxLayout()
         bar_row.setSpacing(8)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search PID, process name, user, command line…")
+        self.search_edit.setPlaceholderText("Search PID, process name, user, command line…  (Click any column header to sort · Right-click row for actions)")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(lambda _t: self._refresh_table())
         bar_row.addWidget(self.search_edit, 1)
@@ -1801,10 +1832,18 @@ class ProcessesTab(QWidget):
 
         bar_row.addWidget(_make_label("Sort", "small"))
         self.sort_combo = QComboBox()
-        for label_txt, _key in self.SORT_OPTIONS:
-            self.sort_combo.addItem(label_txt)
-        self.sort_combo.currentIndexChanged.connect(lambda _i: self._refresh_table())
+        for label_txt, key in self.SORT_OPTIONS:
+            self.sort_combo.addItem(label_txt, key)
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_combo_changed)
         bar_row.addWidget(self.sort_combo)
+
+        self.btn_sort_dir = _make_btn(
+            "▼ High→Low",
+            self._toggle_sort_direction,
+            "outlined",
+            "Toggle Highest-to-Lowest (▼) vs Lowest-to-Highest (▲) order",
+        )
+        bar_row.addWidget(self.btn_sort_dir)
 
         self.tree_check = QCheckBox("Tree View")
         self.tree_check.toggled.connect(lambda _c: self._refresh_table())
@@ -1815,54 +1854,77 @@ class ProcessesTab(QWidget):
         bar_lay.addLayout(bar_row)
         root.addWidget(bar_card)
 
-        # Main Processes QTableWidget
-        table_card, table_lay = _make_card(margin=10, spacing=6)
+        # Main Processes QTableWidget with clickable sortable headers & right-click context menu
+        table_card, table_lay = _make_card(margin=8, spacing=4)
         self.table = _make_table(
-            ("PID", "Process", "User", "State", "CPU %", "RAM %", "RSS", "Read/s", "Write/s", "Sockets"),
+            tuple(lbl for lbl, _k in self.COLUMN_SPECS),
             col_widths={
                 0: 76,
-                2: 96,
-                3: 88,
-                4: 76,
-                5: 76,
-                6: 92,
-                7: 92,
-                8: 92,
-                9: 72,
+                2: 92,
+                3: 84,
+                4: 78,
+                5: 78,
+                6: 90,
+                7: 90,
+                8: 90,
+                9: 74,
             },
             stretch_cols=(1,),
-            min_height=220,
+            min_height=136,
         )
+        h_hdr = self.table.horizontalHeader()
+        if h_hdr is not None:
+            h_hdr.setSectionsClickable(True)
+            h_hdr.setSortIndicatorShown(True)
+            h_hdr.setSortIndicator(self._sort_col, Qt.SortOrder.DescendingOrder)
+            h_hdr.sectionClicked.connect(self._on_header_clicked)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.itemSelectionChanged.connect(self._update_inspector)
+        self._update_header_labels()
         table_lay.addWidget(self.table, 1)
         root.addWidget(table_card, 1)
 
-        # Selected Process Inspector panel
-        insp_card, insp_lay = _make_card(margin=13, spacing=8)
+        # Compact Selected Process Inspector panel (fits cleanly without clipping bottom buttons)
+        insp_card, insp_lay = _make_card(margin=9, spacing=5)
         insp_hdr = QHBoxLayout()
-        self.insp_title_lbl = _make_label("Selected Process Inspector — Select a process row", "cardTitle", wrap=True)
-        insp_hdr.addWidget(self.insp_title_lbl, 1)
-        self.insp_anomaly_badge = _make_label("Idle", "badge")
+        insp_hdr.setSpacing(10)
+        self.insp_title_lbl = _make_label("Selected Process — Click or right-click any process row", "cardTitle", wrap=False)
+        insp_hdr.addWidget(self.insp_title_lbl)
+        self.insp_meta_lbl = _make_label("PID —  ·  User —  ·  PPID —  ·  State —", "muted", wrap=False)
+        insp_hdr.addWidget(self.insp_meta_lbl, 1)
+        self.insp_anomaly_badge = _make_label("No Selection", "badge")
         insp_hdr.addWidget(self.insp_anomaly_badge)
         insp_lay.addLayout(insp_hdr)
 
-        self.insp_meta_lbl = _make_label("PID —  ·  User —  ·  PPID —  ·  Threads —  ·  State —", "muted", wrap=True)
-        insp_lay.addWidget(self.insp_meta_lbl)
-
-        self.insp_cmd_lbl = _make_label("Command: —", "small", wrap=True, selectable=True)
+        self.insp_cmd_lbl = _make_label("Command: —", "small", wrap=False, selectable=True)
         insp_lay.addWidget(self.insp_cmd_lbl)
 
         sparks_row = QHBoxLayout()
-        sparks_row.setSpacing(10)
-        self.proc_cpu_spark = MultiSpark((("Process CPU %", "blue"),), fixed_max=100.0, height=54)
-        self.proc_ram_spark = MultiSpark((("Process RAM %", "iris"),), fixed_max=100.0, height=54)
+        sparks_row.setSpacing(8)
+        self.proc_cpu_spark = MultiSpark((("Process CPU %", "blue"),), fixed_max=100.0, height=38)
+        self.proc_ram_spark = MultiSpark((("Process RAM %", "iris"),), fixed_max=100.0, height=38)
         sparks_row.addWidget(self.proc_cpu_spark, 1)
         sparks_row.addWidget(self.proc_ram_spark, 1)
         insp_lay.addLayout(sparks_row)
 
         act_row = QHBoxLayout()
-        self.term_status_lbl = _make_label("", "small", wrap=True)
+        act_row.setSpacing(7)
+        self.term_status_lbl = _make_label("Tip: Click any column header to sort · Right-click any process to terminate, freeze, or add to Studio / Gamer / Developer profile.", "small", wrap=False)
         act_row.addWidget(self.term_status_lbl, 1)
+
+        self.btn_add_profile = _make_btn(
+            "Add to Freeze Profile ▾",
+            self._open_add_profile_menu_from_button,
+            "outlined",
+            "Add selected process/app to Studio, Gamer, Developer, or a custom Freeze Profile",
+        )
+        self.btn_freeze_now = _make_btn(
+            "Freeze Process",
+            self._toggle_selected_freeze,
+            "",
+            "Immediately pause (SIGSTOP) or resume (SIGCONT) the selected user process",
+        )
         self.btn_sigterm = _make_btn(
             "Terminate (SIGTERM)",
             lambda: self._confirm_terminate(force=False),
@@ -1875,8 +1937,12 @@ class ProcessesTab(QWidget):
             "",
             "Immediately force-kill (SIGKILL) the selected process",
         )
+        self.btn_add_profile.setEnabled(False)
+        self.btn_freeze_now.setEnabled(False)
         self.btn_sigterm.setEnabled(False)
         self.btn_sigkill.setEnabled(False)
+        act_row.addWidget(self.btn_add_profile)
+        act_row.addWidget(self.btn_freeze_now)
         act_row.addWidget(self.btn_sigterm)
         act_row.addWidget(self.btn_sigkill)
         insp_lay.addLayout(act_row)
@@ -1917,11 +1983,62 @@ class ProcessesTab(QWidget):
         except (TypeError, ValueError):
             return None
 
+    def _get_freeze_manager(self):
+        if self.freeze_manager is None:
+            tc = _get_telemetry_core()
+            self.freeze_manager = tc.FreezeProfileManager()
+        return self.freeze_manager
+
+    def _update_header_labels(self) -> None:
+        arrow = " ▼" if self._sort_desc else " ▲"
+        labels = [
+            f"{lbl}{arrow}" if idx == self._sort_col else lbl
+            for idx, (lbl, _k) in enumerate(self.COLUMN_SPECS)
+        ]
+        self.table.setHorizontalHeaderLabels(labels)
+        h_hdr = self.table.horizontalHeader()
+        if h_hdr is not None:
+            order = Qt.SortOrder.DescendingOrder if self._sort_desc else Qt.SortOrder.AscendingOrder
+            h_hdr.setSortIndicator(self._sort_col, order)
+        set_text(self.btn_sort_dir, "▼ High→Low" if self._sort_desc else "▲ Low→High")
+
+    def _on_header_clicked(self, col_idx: int) -> None:
+        if not (0 <= col_idx < len(self.COLUMN_SPECS)):
+            return
+        if col_idx == self._sort_col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col = col_idx
+            self._sort_desc = True  # First click lists Highest -> Lowest; second click reverses!
+        sort_key = self.COLUMN_SPECS[self._sort_col][1]
+        self.sort_combo.blockSignals(True)
+        c_idx = self.sort_combo.findData(sort_key)
+        if c_idx >= 0:
+            self.sort_combo.setCurrentIndex(c_idx)
+        self.sort_combo.blockSignals(False)
+        self._update_header_labels()
+        self._refresh_table()
+
+    def _on_sort_combo_changed(self, _idx: int) -> None:
+        chosen_key = self.sort_combo.currentData()
+        if not isinstance(chosen_key, str):
+            return
+        for idx, (_lbl, key) in enumerate(self.COLUMN_SPECS):
+            if key == chosen_key:
+                self._sort_col = idx
+                self._sort_desc = True
+                break
+        self._update_header_labels()
+        self._refresh_table()
+
+    def _toggle_sort_direction(self) -> None:
+        self._sort_desc = not self._sort_desc
+        self._update_header_labels()
+        self._refresh_table()
+
     def _sort_key_name(self) -> tuple[str, bool]:
-        idx = max(0, min(len(self.SORT_OPTIONS) - 1, self.sort_combo.currentIndex()))
-        key = self.SORT_OPTIONS[idx][1]
-        descending = key not in ("pid", "name")
-        return key, descending
+        idx = max(0, min(len(self.COLUMN_SPECS) - 1, self._sort_col))
+        return self.COLUMN_SPECS[idx][1], self._sort_desc
 
     def _refresh_table(self) -> None:
         tc = _get_telemetry_core()
@@ -1990,14 +2107,16 @@ class ProcessesTab(QWidget):
         pid = self._selected_pid()
         proc = self._by_pid.get(pid) if pid is not None else None
         if proc is None:
-            set_text(self.insp_title_lbl, "Selected Process Inspector — Select a process row")
-            set_text(self.insp_meta_lbl, "PID —  ·  User —  ·  PPID —  ·  Threads —  ·  State —")
+            set_text(self.insp_title_lbl, "Selected Process — Click or right-click any process row")
+            set_text(self.insp_meta_lbl, "PID —  ·  User —  ·  PPID —  ·  State —")
             set_text(self.insp_cmd_lbl, "Command: —")
             self._inspector_tone = "muted"
             set_text(self.insp_anomaly_badge, "No Selection")
             set_css(self.insp_anomaly_badge, _badge_css(self.colors, self._inspector_tone))
             self.proc_cpu_spark.set_series(())
             self.proc_ram_spark.set_series(())
+            self.btn_add_profile.setEnabled(False)
+            self.btn_freeze_now.setEnabled(False)
             self.btn_sigterm.setEnabled(False)
             self.btn_sigkill.setEnabled(False)
             return
@@ -2010,7 +2129,7 @@ class ProcessesTab(QWidget):
             f"State: {proc.status}  ·  RSS: {format_bytes(proc.memory_rss_bytes)}  ·  Sockets: {proc.net_connections}",
         )
         cmd = proc.cmdline or proc.name
-        short_cmd = cmd if len(cmd) <= 220 else (cmd[:217] + "…")
+        short_cmd = cmd if len(cmd) <= 135 else (cmd[:132] + "…")
         set_text(self.insp_cmd_lbl, f"Command: {short_cmd}")
         self.insp_cmd_lbl.setToolTip(cmd)
 
@@ -2039,9 +2158,190 @@ class ProcessesTab(QWidget):
         self.proc_cpu_spark.set_series(cpu_hist)
         self.proc_ram_spark.set_series(mem_hist)
 
-        can_signal = proc.pid > 1 and proc.pid != os.getpid()
+        is_zombie = proc.status.lower() == "zombie"
+        can_signal = proc.pid > 1 and proc.pid != os.getpid() and not is_zombie
         self.btn_sigterm.setEnabled(can_signal)
         self.btn_sigkill.setEnabled(can_signal)
+        self.btn_add_profile.setEnabled(proc.pid > 1 and proc.pid != os.getpid())
+        is_stopped = proc.status.lower() == "stopped"
+        set_text(self.btn_freeze_now, "Resume Process" if is_stopped else "Freeze Process")
+        self.btn_freeze_now.setEnabled(can_signal)
+
+    def _menu_stylesheet(self) -> str:
+        c = self.colors
+        return (
+            f"QMenu {{background:{c['panel']};color:{c['ink']};border:1px solid {c['border']};"
+            f"border-radius:9px;padding:6px;font:13px 'Noto Sans';}}"
+            f"QMenu::item {{padding:6px 14px;border-radius:6px;}}"
+            f"QMenu::item:selected {{background:{c['raised']};color:{c['accent']};}}"
+            f"QMenu::item:disabled {{color:{c['muted']};}}"
+            f"QMenu::separator {{height:1px;background:{c['border']};margin:4px 6px;}}"
+        )
+
+    def _populate_profile_submenu(self, menu: QMenu, proc: ProcessInfo) -> None:
+        mgr = self._get_freeze_manager()
+        tc = _get_telemetry_core()
+        prot, why = tc.is_target_freeze_protected("process", proc.name, cmdline=proc.cmdline, pid=proc.pid)
+        if prot:
+            act_prot = QAction(f"Protected: {why[:72]}", menu)
+            act_prot.setEnabled(False)
+            menu.addAction(act_prot)
+            return
+
+        existing_in = set(mgr.profiles_containing_process(proc.name))
+        for prof in mgr.list_profiles():
+            already = prof.name in existing_in
+            prefix = "✓ " if already else "+ "
+            act = QAction(f"{prefix}{prof.name}  ({len(prof.targets)} item{'s' if len(prof.targets) != 1 else ''})", menu)
+            if already:
+                act.triggered.connect(lambda _c=False, pn=prof.name, p=proc: self._remove_proc_from_profile(pn, p))
+                act.setToolTip(f"Click to remove '{proc.name}' from {prof.name}")
+            else:
+                act.triggered.connect(lambda _c=False, pn=prof.name, p=proc: self._add_proc_to_profile(pn, p))
+            menu.addAction(act)
+
+        menu.addSeparator()
+        act_new = QAction(f"+ Create New Freeze Profile with '{proc.name}'…", menu)
+        act_new.triggered.connect(lambda _c=False, p=proc: self._create_profile_with_proc(p))
+        menu.addAction(act_new)
+
+        if callable(self.on_open_profiles_tab):
+            act_open = QAction("Open Freeze Profiles Manager →", menu)
+            act_open.triggered.connect(lambda _c=False: self.on_open_profiles_tab(None))
+            menu.addAction(act_open)
+
+    def _open_add_profile_menu_from_button(self) -> None:
+        pid = self._selected_pid()
+        proc = self._by_pid.get(pid) if pid is not None else None
+        if proc is None:
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet(self._menu_stylesheet())
+        self._populate_profile_submenu(menu, proc)
+        menu.exec(self.btn_add_profile.mapToGlobal(QPoint(0, self.btn_add_profile.height() + 2)))
+
+    def _show_context_menu(self, pos: QPoint) -> None:
+        row = self.table.rowAt(pos.y())
+        if row >= 0:
+            self.table.selectRow(row)
+        pid = self._selected_pid()
+        proc = self._by_pid.get(pid) if pid is not None else None
+        if proc is None:
+            return
+
+        menu = QMenu(self)
+        menu.setStyleSheet(self._menu_stylesheet())
+
+        hdr_act = QAction(f"{proc.name}  (PID {proc.pid} · {proc.username} · {proc.cpu_percent:.1f}% CPU)", menu)
+        hdr_act.setEnabled(False)
+        menu.addAction(hdr_act)
+        menu.addSeparator()
+
+        is_zombie = proc.status.lower() == "zombie"
+        is_stopped = proc.status.lower() == "stopped"
+        can_signal = proc.pid > 1 and proc.pid != os.getpid() and not is_zombie
+
+        act_term = QAction("Terminate Process (SIGTERM)", menu)
+        act_term.setEnabled(can_signal)
+        act_term.triggered.connect(lambda _c=False: self._confirm_terminate(force=False))
+        menu.addAction(act_term)
+
+        act_kill = QAction("Force Kill Process (SIGKILL)", menu)
+        act_kill.setEnabled(can_signal)
+        act_kill.triggered.connect(lambda _c=False: self._confirm_terminate(force=True))
+        menu.addAction(act_kill)
+
+        act_frz = QAction(
+            "Resume Frozen Process (SIGCONT)" if is_stopped else "Freeze Process Now (SIGSTOP)",
+            menu,
+        )
+        act_frz.setEnabled(can_signal)
+        act_frz.triggered.connect(lambda _c=False: self._toggle_selected_freeze())
+        menu.addAction(act_frz)
+
+        menu.addSeparator()
+        prof_sub = menu.addMenu(f"Freeze Profiles (Studio / Gamer / Developer) — '{proc.name}'")
+        if prof_sub is not None:
+            prof_sub.setStyleSheet(self._menu_stylesheet())
+            self._populate_profile_submenu(prof_sub, proc)
+
+        existing = self._get_freeze_manager().profiles_containing_process(proc.name)
+        if existing:
+            rem_sub = menu.addMenu(f"Remove '{proc.name}' from Profile ({len(existing)})")
+            if rem_sub is not None:
+                rem_sub.setStyleSheet(self._menu_stylesheet())
+                for pn in existing:
+                    r_act = QAction(f"Remove from {pn}", rem_sub)
+                    r_act.triggered.connect(lambda _c=False, name=pn, p=proc: self._remove_proc_from_profile(name, p))
+                    rem_sub.addAction(r_act)
+
+        menu.addSeparator()
+        act_copy = QAction("Copy Command Line & PID", menu)
+        act_copy.triggered.connect(lambda _c=False, p=proc: self._copy_proc_info(p))
+        menu.addAction(act_copy)
+
+        vp = self.table.viewport()
+        global_pt = vp.mapToGlobal(pos) if vp is not None else self.table.mapToGlobal(pos)
+        menu.exec(global_pt)
+
+    def _copy_proc_info(self, proc: ProcessInfo) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(f"PID {proc.pid} ({proc.name}): {proc.cmdline or proc.name}")
+            set_text(self.term_status_lbl, f"Copied PID {proc.pid} ({proc.name}) command line to clipboard.")
+
+    def _add_proc_to_profile(self, profile_name: str, proc: ProcessInfo) -> None:
+        ok, msg = self._get_freeze_manager().add_target(profile_name, "process", proc.name, proc.name)
+        set_text(self.term_status_lbl, msg)
+        if not ok:
+            QMessageBox.information(self, "Freeze Profile Guard", msg)
+        elif callable(self.on_profiles_changed):
+            self.on_profiles_changed(profile_name)
+
+    def _remove_proc_from_profile(self, profile_name: str, proc: ProcessInfo) -> None:
+        _ok, msg = self._get_freeze_manager().remove_target(profile_name, "process", proc.name)
+        set_text(self.term_status_lbl, msg)
+        if callable(self.on_profiles_changed):
+            self.on_profiles_changed(profile_name)
+
+    def _create_profile_with_proc(self, proc: ProcessInfo) -> None:
+        tc = _get_telemetry_core()
+        prot, why = tc.is_target_freeze_protected("process", proc.name, cmdline=proc.cmdline, pid=proc.pid)
+        if prot:
+            QMessageBox.warning(self, "Protected Process", why)
+            return
+        name, ok = QInputDialog.getText(
+            self,
+            "Create New Freeze Profile",
+            f"Profile name (will include '{proc.name}'):",
+        )
+        if not ok or not name.strip():
+            return
+        mgr = self._get_freeze_manager()
+        created, msg = mgr.create_profile(name.strip())
+        if not created:
+            QMessageBox.warning(self, "Create Freeze Profile", msg)
+            return
+        _added, add_msg = mgr.add_target(name.strip(), "process", proc.name, proc.name)
+        set_text(self.term_status_lbl, f"{msg} {add_msg}")
+        if callable(self.on_profiles_changed):
+            self.on_profiles_changed(name.strip())
+
+    def _toggle_selected_freeze(self) -> None:
+        pid = self._selected_pid()
+        proc = self._by_pid.get(pid) if pid is not None else None
+        if proc is None:
+            return
+        want_freeze = proc.status.lower() != "stopped"
+        if callable(self.freeze_pid_fn):
+            res = self.freeze_pid_fn(proc.pid, want_freeze)
+        else:
+            tc = _get_telemetry_core()
+            res = tc.SystemMonitor().toggle_freeze_pid(proc.pid, freeze=want_freeze)
+        msg = str(getattr(res, "message", "Updated process freeze state."))
+        set_text(self.term_status_lbl, msg)
+        if getattr(res, "success", True) is False:
+            QMessageBox.warning(self, "Process Freeze Guard", msg)
 
     def _confirm_terminate(self, *, force: bool) -> None:
         pid = self._selected_pid()
@@ -2105,22 +2405,30 @@ class ProcessesTab(QWidget):
 
 
 class AlertsDiagnosticsTab(QWidget):
-    """Grounded system health diagnostics, txt report export, alert thresholds, and alert history."""
+    """Grounded system health diagnostics, deep failure/improvement analyzer, txt export, and alerts."""
 
     def __init__(
         self,
         alert_engine: Optional[object] = None,
         ai_manager: Optional[object] = None,
+        freeze_manager: Optional[object] = None,
+        ask_ai_callback: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.colors: dict[str, str] = DARK
         self._alert_engine = alert_engine
         self._ai_manager = ai_manager
+        self._freeze_manager = freeze_manager
+        self._ask_ai_callback = ask_ai_callback
         self._latest_snapshot: Optional[SystemSnapshot] = None
+        self._latest_processes: list[ProcessInfo] = []
+        self._latest_power_profile: Optional[str] = None
         self._latest_report: Optional[SystemDiagnosticReport] = None
+        self._latest_deep = None
         self._prefs_loaded_for: Optional[int] = None
         self._diag_tone = "muted"
+        self._deep_tone = "muted"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -2130,15 +2438,71 @@ class AlertsDiagnosticsTab(QWidget):
         root.setContentsMargins(2, 2, 4, 2)
         root.setSpacing(11)
 
-        # Card 1: System Health Diagnostics
+        # Card 0: Deep Hardware, Fan, Thermal & Service Failure / Improvement Analyzer
+        deep_card, deep_lay = _make_card()
+        deep_hdr = QHBoxLayout()
+        deep_hdr.setSpacing(8)
+        deep_hdr.addWidget(_make_label("Full-System & Utility Failure-Risk / Improvement Analyzer", "cardTitle"))
+        self.deep_badge = _make_label("ANALYZING…", "badge")
+        deep_hdr.addWidget(self.deep_badge)
+        deep_hdr.addStretch(1)
+
+        self.deep_filter_combo = QComboBox()
+        self.deep_filter_combo.addItems([
+            "All Audited Areas",
+            "Needs Attention Only (Failure Risk + Improve)",
+            "Services & Processes",
+            "Cooling & Fans",
+            "Thermals",
+            "Storage & SMART",
+            "CPU & Power",
+            "Memory & GPU",
+            "DEV UTILITIES",
+        ])
+        self.deep_filter_combo.currentIndexChanged.connect(lambda _i: self._refresh_deep_table())
+        deep_hdr.addWidget(self.deep_filter_combo)
+
+        self.btn_run_deep = _make_btn(
+            "Analyze System & Utility",
+            self.run_diagnostics_now,
+            "primary",
+            "Scan all services, fans, temperatures, SMART drives, battery wear, and DEV UTILITIES capabilities for improvement or failure signs",
+        )
+        self.btn_ask_ai_diag = _make_btn(
+            "Ask Local AI About Findings",
+            self._send_findings_to_ai,
+            "outlined",
+            "Send any detected warnings or improvement opportunities to Local AI for step-by-step guidance",
+        )
+        deep_hdr.addWidget(self.btn_run_deep)
+        deep_hdr.addWidget(self.btn_ask_ai_diag)
+        deep_lay.addLayout(deep_hdr)
+
+        self.deep_summary_lbl = _make_label(
+            "Audits systemd system/user services, zombie/stuck processes, fan tachometers & bearing risk, CPU/GPU/NVMe thermal paste & headroom, SMART flash wear/media errors, and DEV UTILITIES health.",
+            "muted",
+            wrap=True,
+        )
+        deep_lay.addWidget(self.deep_summary_lbl)
+
+        self.deep_table = _make_table(
+            ("Severity", "Area", "Component", "Observed Condition / Telemetry", "Recommended Improvement / Fix"),
+            col_widths={0: 96, 1: 145, 2: 185},
+            stretch_cols=(3, 4),
+            min_height=210,
+        )
+        deep_lay.addWidget(self.deep_table)
+        root.addWidget(deep_card)
+
+        # Card 1: System Health Diagnostics (8-Subsystem Summary)
         diag_card, diag_lay = _make_card()
         diag_hdr = QHBoxLayout()
-        diag_hdr.addWidget(_make_label("System Health Diagnostics", "cardTitle"))
+        diag_hdr.addWidget(_make_label("8-Subsystem Health Snapshot", "cardTitle"))
         self.diag_badge = _make_label("PENDING", "badge")
         diag_hdr.addWidget(self.diag_badge)
         diag_hdr.addStretch(1)
-        self.btn_run_diag = _make_btn("Run Diagnostics", self.run_diagnostics_now, "outlined")
-        self.btn_export_diag = _make_btn("Export Report…", self.export_diagnostics_report)
+        self.btn_run_diag = _make_btn("Refresh Snapshot", self.run_diagnostics_now, "outlined")
+        self.btn_export_diag = _make_btn("Export Full Report…", self.export_diagnostics_report)
         diag_hdr.addWidget(self.btn_run_diag)
         diag_hdr.addWidget(self.btn_export_diag)
         diag_lay.addLayout(diag_hdr)
@@ -2150,7 +2514,7 @@ class AlertsDiagnosticsTab(QWidget):
             ("Status", "Subsystem", "Headline", "Details"),
             col_widths={0: 84, 1: 155, 2: 270},
             stretch_cols=(3,),
-            min_height=230,
+            min_height=190,
         )
         diag_lay.addWidget(self.diag_table)
         root.addWidget(diag_card)
@@ -2287,6 +2651,9 @@ class AlertsDiagnosticsTab(QWidget):
         self.colors = colors
         set_css(self, _supplemental_tab_css(colors))
         set_css(self.diag_badge, _badge_css(colors, self._diag_tone))
+        set_css(self.deep_badge, _badge_css(colors, self._deep_tone))
+        if self._latest_deep is not None:
+            self._refresh_deep_table()
 
     def save_thresholds(self) -> None:
         tc = _get_telemetry_core()
@@ -2357,6 +2724,99 @@ class AlertsDiagnosticsTab(QWidget):
         self._latest_report = report
         self._render_diagnostic_report(report)
 
+        analyze_fn = getattr(tc, "analyze_system_health_and_improvements", None)
+        if callable(analyze_fn):
+            fp_sum = (
+                self._freeze_manager.active_session_summary()
+                if self._freeze_manager is not None and hasattr(self._freeze_manager, "active_session_summary")
+                else None
+            )
+            deep = analyze_fn(
+                self._latest_snapshot,
+                processes=self._latest_processes,
+                alerts=active,
+                ollama_state=ollama_desc,
+                power_profile=self._latest_power_profile,
+                freeze_summary=fp_sum,
+            )
+            self._latest_deep = deep
+            self._render_deep_analysis(deep)
+
+    def _render_deep_analysis(self, deep) -> None:
+        self._latest_deep = deep
+        verdict = str(getattr(deep, "overall_verdict", "INFO")).upper()
+        score = int(getattr(deep, "health_score", 100))
+        if "FAILURE" in verdict:
+            self._deep_tone = "crit"
+        elif "IMPROVEMENT" in verdict:
+            self._deep_tone = "warn"
+        elif verdict == "OPTIMAL":
+            self._deep_tone = "ok"
+        else:
+            self._deep_tone = "info"
+        set_text(self.deep_badge, f"SCORE {score}/100 · {verdict}")
+        set_css(self.deep_badge, _badge_css(self.colors, self._deep_tone))
+        set_text(self.deep_summary_lbl, str(getattr(deep, "summary", "")))
+        self._refresh_deep_table()
+
+    def _refresh_deep_table(self) -> None:
+        deep = self._latest_deep
+        if deep is None:
+            return
+        flt = self.deep_filter_combo.currentText()
+        rows = []
+        colors_list: list[Optional[str]] = []
+        for idx, f in enumerate(getattr(deep, "findings", ())):
+            if flt == "Needs Attention Only (Failure Risk + Improve)" and f.severity == "HEALTHY":
+                continue
+            elif flt not in ("All Audited Areas", "Needs Attention Only (Failure Risk + Improve)") and f.category != flt:
+                continue
+            sev_lbl = "FAIL RISK" if f.severity == "FAIL_RISK" else f.severity
+            rows.append(
+                (
+                    (sev_lbl, f"{f.category}:{f.component}:{idx}"),
+                    f.category,
+                    f.component,
+                    f.observation,
+                    f.recommendation,
+                )
+            )
+            if f.severity == "FAIL_RISK":
+                colors_list.append(self.colors["warn"])
+            elif f.severity == "IMPROVE":
+                colors_list.append(self.colors["amber"])
+            else:
+                colors_list.append(self.colors["accent"])
+
+        sync_table(
+            self.deep_table,
+            rows,
+            col_alignments=(ALIGN_C, ALIGN_L, ALIGN_L, ALIGN_L, ALIGN_L),
+            row_colors=colors_list,
+            key_col=0,
+        )
+
+    def _send_findings_to_ai(self) -> None:
+        if self._latest_deep is None:
+            self.run_diagnostics_now()
+        if self._latest_deep is None or not callable(self._ask_ai_callback):
+            return
+        issues = [
+            f"[{f.severity}] {f.category} ({f.component}): {f.observation} -> {f.recommendation}"
+            for f in getattr(self._latest_deep, "findings", ())
+            if f.severity != "HEALTHY"
+        ]
+        if issues:
+            prompt = (
+                "Analyze these diagnostic warnings and improvement findings on my Linux system and give me concrete step-by-step fixes:\n"
+                + "\n".join(issues[:6])
+            )
+        else:
+            prompt = (
+                "My system scored 100/100 in DEV UTILITIES deep diagnostics. Review my live CPU, GPU, fan, thermal, and storage metrics and suggest any proactive tuning."
+            )
+        self._ask_ai_callback(prompt)
+
     def _render_diagnostic_report(self, report: SystemDiagnosticReport) -> None:
         ov = (report.overall_status or "INFO").upper()
         if ov in ("WARNING", "CRIT", "CRITICAL"):
@@ -2421,11 +2881,12 @@ class AlertsDiagnosticsTab(QWidget):
         fmt_fn = getattr(tc, "format_diagnostic_report_text", None)
         if callable(fmt_fn):
             sig = inspect.signature(fmt_fn)
-            text = (
-                fmt_fn(self._latest_report, self._latest_snapshot)
-                if len(sig.parameters) >= 2
-                else fmt_fn(self._latest_report)
-            )
+            if "deep_analysis" in sig.parameters:
+                text = fmt_fn(self._latest_report, self._latest_snapshot, deep_analysis=self._latest_deep)
+            elif len(sig.parameters) >= 2:
+                text = fmt_fn(self._latest_report, self._latest_snapshot)
+            else:
+                text = fmt_fn(self._latest_report)
         else:
             lines = [
                 f"DEV UTILITIES — System Diagnostic Report ({self._latest_report.overall_status})",
@@ -2491,11 +2952,18 @@ class AlertsDiagnosticsTab(QWidget):
         self,
         snapshot: Optional[SystemSnapshot] = None,
         alert_engine: Optional[object] = None,
+        *,
+        processes: Optional[Sequence[ProcessInfo]] = None,
+        power_profile: Optional[str] = None,
         **_kwargs,
     ) -> None:
         if alert_engine is not None and alert_engine is not self._alert_engine:
             self._alert_engine = alert_engine
             self._ensure_engine_loaded()
+        if processes is not None:
+            self._latest_processes = list(processes)
+        if power_profile is not None:
+            self._latest_power_profile = power_profile
         if snapshot is not None:
             first = self._latest_snapshot is None
             self._latest_snapshot = snapshot

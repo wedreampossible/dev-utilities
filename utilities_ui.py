@@ -29,13 +29,17 @@ from telemetry_models import (
 )
 from telemetry_core import (
     AlertEngine,
+    FreezeProfileManager,
     ProcessHistoryTracker,
     SystemMonitor,
     TelemetryHistory,
+    is_target_freeze_protected,
     write_live_telemetry_cache,
 )
 from ai_engine import AiEngineManager
 from utilities_pages import (
+    ALIGN_C,
+    ALIGN_L,
     AlertsDiagnosticsTab,
     GpuCoolingTab,
     LocalAiTab,
@@ -43,8 +47,10 @@ from utilities_pages import (
     ProcessesTab,
     StorageTab,
     SystemCpuTab,
+    _badge_css,
     set_css,
     set_text,
+    sync_table,
 )
 from utilities_hud import HudOverlay
 
@@ -278,6 +284,10 @@ class Utilities(QMainWindow):
         self.process_history=ProcessHistoryTracker(max_points=40)
         self.alert_engine=AlertEngine(notify_fn=self._send_desktop_alert if self.auto_telemetry else None)
         self.ai_manager=AiEngineManager()
+        fp_cfg=(self.settings.parent/'freeze_profiles.json') if self.settings!=PREFS else None
+        fp_sess=(self.settings.parent/'freeze_profile_session.json') if self.settings!=PREFS else None
+        self.freeze_manager=FreezeProfileManager(config_path=fp_cfg,session_path=fp_sess)
+        self._fp_services_loaded=False
         self.latest_snapshot=None
         self.latest_processes=[]
         self.latest_alerts=[]
@@ -478,8 +488,99 @@ class Utilities(QMainWindow):
         foot,r=frame();self.counts=label('','small',True);r.addWidget(self.counts,1)
         self.review_btn=click('Review Turbo  →',self.review_turbo,'outlined');r.addWidget(self.review_btn);p.addWidget(foot)
     def profile_page(self):
-        panel,g=frame('panel',True,16,10);self.stack.addWidget(panel)
-        strip,s=frame();s.addWidget(label('Saved profiles','cardTitle'),1)
+        prof_scroll=QScrollArea();prof_scroll.setWidgetResizable(True);self.stack.addWidget(prof_scroll)
+        prof_host=QWidget();prof_scroll.setWidget(prof_host)
+        outer=line(prof_host,True,0,11)
+
+        # Card 1: Studio / Gamer / Developer & Custom App/Service Freeze Profile Manager
+        fp_panel,fp=frame('panel',True,15,9)
+        fp_top,ft=frame('',False,0,8)
+        ft.addWidget(label('App & Service Freeze Profiles  (Studio · Gamer · Developer)','cardTitle'))
+        self.fp_status_badge=label('Idle · All apps running','badge')
+        ft.addWidget(self.fp_status_badge)
+        ft.addStretch(1)
+        self.btn_fp_thaw=click('Thaw / Restore All',self._deactivate_freeze_profile,'outlined','Resume all frozen processes and thaw all frozen user services immediately')
+        self.btn_fp_activate=click('Activate & Freeze Profile',self._activate_selected_freeze_profile,'primary','Switch to this profile and freeze its running apps & user services')
+        ft.addWidget(self.btn_fp_thaw);ft.addWidget(self.btn_fp_activate)
+        fp.addWidget(fp_top)
+
+        fp_bar,fb=frame('',False,0,8)
+        fb.addWidget(label('Profile','small'))
+        self.fp_combo=QComboBox();self.fp_combo.setMinimumWidth(145)
+        self.fp_combo.setAccessibleName('Freeze profile selector')
+        self.fp_combo.currentIndexChanged.connect(lambda _=0:self._refresh_freeze_profile_ui(reload_combo=False))
+        fb.addWidget(self.fp_combo)
+
+        self.btn_fp_studio=click('Studio',lambda:self._select_freeze_profile_by_name('Studio'),'outlined','Select Studio freeze profile')
+        self.btn_fp_gamer=click('Gamer',lambda:self._select_freeze_profile_by_name('Gamer'),'outlined','Select Gamer freeze profile')
+        self.btn_fp_dev=click('Developer',lambda:self._select_freeze_profile_by_name('Developer'),'outlined','Select Developer freeze profile')
+        for qb in (self.btn_fp_studio,self.btn_fp_gamer,self.btn_fp_dev):fb.addWidget(qb)
+
+        fb.addWidget(label('Power','small'))
+        self.fp_power_combo=QComboBox()
+        for pm_key,pm_lbl in (('performance','Performance'),('balanced','Balanced'),('power-saver','Eco'),('keep','Keep Current')):
+            self.fp_power_combo.addItem(pm_lbl,pm_key)
+        self.fp_power_combo.currentIndexChanged.connect(self._on_fp_power_changed)
+        fb.addWidget(self.fp_power_combo)
+
+        self.btn_fp_new=click('+ New Profile…',self._create_new_freeze_profile,'outlined','Create a new custom app & service freeze profile')
+        self.btn_fp_del=click('Delete',self._delete_selected_freeze_profile,'','Delete selected freeze profile')
+        fb.addStretch(1)
+        fb.addWidget(self.btn_fp_new);fb.addWidget(self.btn_fp_del)
+        fp.addWidget(fp_bar)
+
+        self.fp_desc_lbl=label('Right-click any process in the Processes tab or add running apps and user services below to freeze them when switching profiles.','muted',True)
+        fp.addWidget(self.fp_desc_lbl)
+
+        self.fp_table=QTableWidget(0,4)
+        self.fp_table.setHorizontalHeaderLabels(['Target App / Service','Type','Identifier','Live System Status'])
+        self.fp_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.fp_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.fp_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.fp_table.setShowGrid(False);self.fp_table.setWordWrap(False)
+        self.fp_table.setMinimumHeight(135)
+        self.fp_table.verticalHeader().hide();self.fp_table.verticalHeader().setDefaultSectionSize(31)
+        fhead=self.fp_table.horizontalHeader()
+        fhead.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
+        fhead.setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
+        fhead.setSectionResizeMode(1,QHeaderView.ResizeMode.ResizeToContents)
+        fhead.setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
+        fhead.setSectionResizeMode(3,QHeaderView.ResizeMode.ResizeToContents)
+        fp.addWidget(self.fp_table,1)
+
+        add_row1,ar1=frame('',False,0,8)
+        ar1.addWidget(label('Running Apps','small'))
+        self.fp_running_combo=QComboBox();self.fp_running_combo.setMinimumWidth(185)
+        ar1.addWidget(self.fp_running_combo,1)
+        self.btn_fp_add_app=click('+ Add App / Process',self._add_running_app_to_fp,'outlined','Add selected running user process to this freeze profile')
+        ar1.addWidget(self.btn_fp_add_app)
+
+        ar1.addWidget(label('User Services','small'))
+        self.fp_service_combo=QComboBox();self.fp_service_combo.setMinimumWidth(205)
+        ar1.addWidget(self.fp_service_combo,1)
+        self.btn_fp_reload_svc=click('↻',self._reload_fp_services_combo,'','Refresh running systemd --user services')
+        self.btn_fp_add_svc=click('+ Add Service',self._add_user_service_to_fp,'outlined','Add selected systemd --user service to this freeze profile')
+        ar1.addWidget(self.btn_fp_reload_svc);ar1.addWidget(self.btn_fp_add_svc)
+        fp.addWidget(add_row1)
+
+        add_row2,ar2=frame('',False,0,8)
+        self.fp_custom_edit=QLineEdit()
+        self.fp_custom_edit.setPlaceholderText('Add custom process name (e.g. blender, chrome, steam) or systemd user service (e.g. my-worker.service)…')
+        self.fp_custom_edit.returnPressed.connect(self._add_custom_target_to_fp)
+        ar2.addWidget(self.fp_custom_edit,1)
+        self.fp_custom_kind=QComboBox()
+        self.fp_custom_kind.addItem('App / Process','process')
+        self.fp_custom_kind.addItem('User Service','service')
+        ar2.addWidget(self.fp_custom_kind)
+        self.btn_fp_add_custom=click('+ Add Custom',self._add_custom_target_to_fp,'outlined')
+        self.btn_fp_rem_target=click('Remove Selected Item',self._remove_selected_fp_target)
+        ar2.addWidget(self.btn_fp_add_custom);ar2.addWidget(self.btn_fp_rem_target)
+        fp.addWidget(add_row2)
+        outer.addWidget(fp_panel,1)
+
+        # Card 2: Original Saved Timed Turbo Setups (100% preserved)
+        panel,g=frame('panel',True,15,9)
+        strip,s=frame();s.addWidget(label('Saved Timed Turbo Setups','cardTitle'),1)
         self.save_btn=self.iconbutton('  Save current setup',self.save_profile,'save','outlined','Save this selection, power mode and restore timer on this computer')
         s.addWidget(self.save_btn);g.addWidget(strip)
         g.addWidget(label('Save a mode, restore timer and selected units on this computer. Loading a profile shows a preview before anything changes.','muted',True))
@@ -487,21 +588,33 @@ class Utilities(QMainWindow):
         self.profile_pick.currentIndexChanged.connect(self.describe_profile);g.addWidget(self.profile_pick)
         self.profile_doc=label('','profile',True);self.profile_doc.setAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop)
         self.profile_doc.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        sc=QScrollArea();sc.setWidgetResizable(True);sc.setWidget(self.profile_doc);g.addWidget(sc,1)
+        sc=QScrollArea();sc.setWidgetResizable(True);sc.setMinimumHeight(88);sc.setWidget(self.profile_doc);g.addWidget(sc)
         buttons,b=frame()
         self.remove_btn=click('Delete profile',self.delete_profile)
         self.pick_btn=click('Load for review',self.load_profile,'outlined')
         b.addWidget(self.remove_btn);b.addStretch();b.addWidget(self.pick_btn);g.addWidget(buttons)
         g.addWidget(label('An app that restarts can receive a new unit name. Check the pause list after loading. Missing or protected units are skipped.','small',True))
+        outer.addWidget(panel)
+        self._refresh_freeze_profile_ui(reload_combo=True)
     def extended_pages(self):
         self.cpu_tab=SystemCpuTab()
         self.gpu_tab=GpuCoolingTab()
         self.storage_tab=StorageTab()
         self.network_tab=NetworkTab()
-        self.processes_tab=ProcessesTab(terminate_fn=self.terminate_process,process_history=self.process_history)
-        self.processes_scroll=QScrollArea();self.processes_scroll.setWidgetResizable(True)
-        self.processes_scroll.setWidget(self.processes_tab)
-        self.alerts_tab=AlertsDiagnosticsTab(alert_engine=self.alert_engine,ai_manager=self.ai_manager)
+        self.processes_tab=ProcessesTab(
+            terminate_fn=self.terminate_process,
+            process_history=self.process_history,
+            freeze_pid_fn=self.toggle_freeze_process,
+            freeze_manager=self.freeze_manager,
+            on_profiles_changed=self._on_freeze_profiles_modified,
+            on_open_profiles_tab=self._open_freeze_profile_editor,
+        )
+        self.alerts_tab=AlertsDiagnosticsTab(
+            alert_engine=self.alert_engine,
+            ai_manager=self.ai_manager,
+            freeze_manager=self.freeze_manager,
+            ask_ai_callback=self._ask_ai_from_diagnostics,
+        )
         for btn in (self.alerts_tab.btn_ack_all,self.alerts_tab.btn_clear_hist,self.alerts_tab.btn_save_thresh):
             btn.clicked.connect(lambda _=False:self._update_alert_badge())
         self.ai_tab=LocalAiTab(ai_manager=self.ai_manager)
@@ -519,7 +632,7 @@ class Utilities(QMainWindow):
             self.gpu_tab,
             self.storage_tab,
             self.network_tab,
-            self.processes_scroll,
+            self.processes_tab,
             self.alerts_tab,
             self.ai_tab,
         ):
@@ -529,6 +642,199 @@ class Utilities(QMainWindow):
         self.note(res.message,not res.success)
         if self.telemetry_worker is not None:self.telemetry_worker.wake()
         return res
+    def toggle_freeze_process(self,pid:int,freeze:bool=True):
+        res=self.system_monitor.toggle_freeze_pid(int(pid),freeze=bool(freeze))
+        self.note(res.message,not res.success)
+        if self.telemetry_worker is not None:self.telemetry_worker.wake()
+        return res
+    def _ask_ai_from_diagnostics(self,prompt:str):
+        self.page(9)
+        if hasattr(self,'ai_tab'):
+            self.ai_tab.question_edit.setText(prompt)
+            self.ai_tab._on_ask_clicked()
+    def _open_freeze_profile_editor(self,profile_name=None):
+        self.page(2)
+        if profile_name:self._select_freeze_profile_by_name(profile_name)
+    def _on_freeze_profiles_modified(self,profile_name=None):
+        self._refresh_freeze_profile_ui(reload_combo=True,select_name=profile_name)
+    def _selected_fp_name(self)->str:
+        return self.fp_combo.currentText().strip() if hasattr(self,'fp_combo') and self.fp_combo.currentIndex()>=0 else 'Studio'
+    def _select_freeze_profile_by_name(self,name:str):
+        idx=self.fp_combo.findText(name,Qt.MatchFlag.MatchFixedString)
+        if idx<0:
+            self.freeze_manager.reset_defaults()
+            self._refresh_freeze_profile_ui(reload_combo=True,select_name=name)
+            return
+        self.fp_combo.setCurrentIndex(idx)
+    def _reload_fp_services_combo(self):
+        if not hasattr(self,'fp_service_combo'):return
+        self.fp_service_combo.clear()
+        svcs=self.freeze_manager.list_user_services() if self.auto_telemetry else []
+        for s in svcs:
+            if s.get('protected'):continue
+            u_name=str(s['unit'])
+            desc=str(s.get('description') or u_name)
+            lbl=f"{u_name}  —  {desc[:44]}" if desc!=u_name else u_name
+            self.fp_service_combo.addItem(lbl,u_name)
+        if self.fp_service_combo.count()==0:
+            for fallback_svc in ('app-org.kde.discover.notifier@autostart.service','tracker-miner-fs-3.service'):
+                self.fp_service_combo.addItem(fallback_svc,fallback_svc)
+        self._fp_services_loaded=True
+    def _reload_fp_running_apps_combo(self):
+        if not hasattr(self,'fp_running_combo'):return
+        prev=self.fp_running_combo.currentData()
+        my_user=os.environ.get('USER') or ''
+        seen_names={}
+        for p in self.latest_processes:
+            if p.pid<=2 or p.pid==os.getpid() or p.status.lower()=='zombie':continue
+            if my_user and p.username not in (my_user,'—'):continue
+            prot,_why=is_target_freeze_protected('process',p.name,cmdline=p.cmdline,pid=p.pid)
+            if prot:continue
+            bucket=seen_names.setdefault(p.name,[0,0.0,0])
+            bucket[0]+=1;bucket[1]+=p.cpu_percent;bucket[2]+=p.memory_rss_bytes
+        self.fp_running_combo.blockSignals(True)
+        self.fp_running_combo.clear()
+        for pname in sorted(seen_names,key=lambda k:(-seen_names[k][1],-seen_names[k][2],k.lower())):
+            cnt,cpu_sum,rss_sum=seen_names[pname]
+            mib=rss_sum/(1024*1024)
+            self.fp_running_combo.addItem(f"{pname}  ({cnt} proc · {cpu_sum:.1f}% CPU · {mib:.0f} MiB)",pname)
+        if prev:
+            p_idx=self.fp_running_combo.findData(prev)
+            if p_idx>=0:self.fp_running_combo.setCurrentIndex(p_idx)
+        self.fp_running_combo.blockSignals(False)
+    def _refresh_freeze_profile_ui(self,*,reload_combo:bool=False,select_name=None):
+        if not hasattr(self,'fp_combo'):return
+        profs=self.freeze_manager.list_profiles()
+        wanted=select_name or self._selected_fp_name()
+        if reload_combo or self.fp_combo.count()!=len(profs):
+            self.fp_combo.blockSignals(True)
+            self.fp_combo.clear()
+            for p in profs:self.fp_combo.addItem(p.name)
+            idx=self.fp_combo.findText(wanted,Qt.MatchFlag.MatchFixedString)
+            if idx>=0:self.fp_combo.setCurrentIndex(idx)
+            self.fp_combo.blockSignals(False)
+        cur_prof=self.freeze_manager.get_profile(self._selected_fp_name())
+        if cur_prof is None and profs:cur_prof=profs[0]
+        sess=self.freeze_manager.active_session_summary()
+        act_name=sess.get('active_profile')
+        tot_frz=int(sess.get('total_frozen') or 0)
+        c=getattr(self,'colors',DARK)
+        if act_name:
+            set_text(self.fp_status_badge,f"ACTIVE: {act_name} · {tot_frz} frozen")
+            set_css(self.fp_status_badge,_badge_css(c,'ok'))
+        else:
+            set_text(self.fp_status_badge,'Idle · All apps running')
+            set_css(self.fp_status_badge,_badge_css(c,'muted'))
+        self.btn_fp_thaw.setEnabled(bool(act_name))
+        if cur_prof is None:return
+        set_text(self.fp_desc_lbl,cur_prof.description or f"Freeze profile '{cur_prof.name}'.")
+        self.fp_power_combo.blockSignals(True)
+        pm_idx=self.fp_power_combo.findData(cur_prof.power_mode)
+        if pm_idx>=0:self.fp_power_combo.setCurrentIndex(pm_idx)
+        self.fp_power_combo.blockSignals(False)
+
+        running_by_name={}
+        stopped_by_name=set()
+        for p in self.latest_processes:
+            low=p.name.lower()
+            running_by_name[low]=running_by_name.get(low,0)+1
+            if p.status.lower()=='stopped':stopped_by_name.add(low)
+        frozen_units_set={str(u).lower() for u in (sess.get('frozen_units') or ())}
+
+        rows=[]
+        row_cols=[]
+        for t in cur_prof.targets:
+            t_low=t.identifier.lower()
+            if t.kind=='service':
+                kind_lbl='User Service'
+                if t_low in frozen_units_set:
+                    st_txt='FROZEN (cgroup)';col_hex=c['amber']
+                else:
+                    st_txt='Configured service';col_hex=None
+            else:
+                kind_lbl='App / Process'
+                cnt=running_by_name.get(t_low,0)
+                if t_low in stopped_by_name:
+                    st_txt=f'FROZEN ({cnt} PID)';col_hex=c['amber']
+                elif cnt>0:
+                    st_txt=f'Running ({cnt} PID)';col_hex=c['accent']
+                else:
+                    st_txt='Not currently running';col_hex=c['muted']
+            rows.append(((t.display_label(),f"{t.kind}:{t.identifier}"),kind_lbl,t.identifier,st_txt))
+            row_cols.append(col_hex)
+        sync_table(self.fp_table,rows,col_alignments=(ALIGN_L,ALIGN_C,ALIGN_L,ALIGN_L),row_colors=row_cols,key_col=0)
+        self._reload_fp_running_apps_combo()
+        if not self._fp_services_loaded:
+            self._reload_fp_services_combo()
+    def _on_fp_power_changed(self,_idx:int=0):
+        pm=self.fp_power_combo.currentData()
+        if isinstance(pm,str):
+            self.freeze_manager.set_profile_power_mode(self._selected_fp_name(),pm)
+    def _create_new_freeze_profile(self):
+        name,ok=QInputDialog.getText(self,'New Freeze Profile','Profile name (e.g. Streaming, Local AI, Focus):')
+        if not ok or not name.strip():return
+        created,msg=self.freeze_manager.create_profile(name.strip())
+        self.note(msg,not created)
+        if created:self._refresh_freeze_profile_ui(reload_combo=True,select_name=name.strip())
+    def _delete_selected_freeze_profile(self):
+        pname=self._selected_fp_name()
+        if not pname:return
+        if not self.confirm('Delete Freeze Profile',f'Remove freeze profile "{pname}"? Any frozen items in it will be thawed first.','Delete'):return
+        ok,msg=self.freeze_manager.delete_profile(pname)
+        self.note(msg,not ok)
+        self._refresh_freeze_profile_ui(reload_combo=True)
+    def _add_running_app_to_fp(self):
+        pname=self.fp_running_combo.currentData()
+        if not isinstance(pname,str) or not pname:
+            self.note('No eligible running user process selected.',True);return
+        ok,msg=self.freeze_manager.add_target(self._selected_fp_name(),'process',pname,pname)
+        self.note(msg,not ok)
+        self._refresh_freeze_profile_ui(reload_combo=False)
+    def _add_user_service_to_fp(self):
+        sname=self.fp_service_combo.currentData()
+        if not isinstance(sname,str) or not sname:
+            self.note('Select a user service first.',True);return
+        ok,msg=self.freeze_manager.add_target(self._selected_fp_name(),'service',sname,sname)
+        self.note(msg,not ok)
+        self._refresh_freeze_profile_ui(reload_combo=False)
+    def _add_custom_target_to_fp(self):
+        ident=self.fp_custom_edit.text().strip()
+        if not ident:return
+        kind=self.fp_custom_kind.currentData() or 'process'
+        if ident.endswith('.service') or ident.endswith('.scope'):kind='service'
+        ok,msg=self.freeze_manager.add_target(self._selected_fp_name(),str(kind),ident,ident)
+        self.note(msg,not ok)
+        if ok:self.fp_custom_edit.clear()
+        self._refresh_freeze_profile_ui(reload_combo=False)
+    def _remove_selected_fp_target(self):
+        row=self.fp_table.currentRow()
+        if row<0:
+            self.note('Select an app or service row in the profile table to remove.',True);return
+        item=self.fp_table.item(row,0)
+        raw=item.data(ROLE) if item is not None else None
+        if not isinstance(raw,str) or ':' not in raw:return
+        kind,ident=raw.split(':',1)
+        ok,msg=self.freeze_manager.remove_target(self._selected_fp_name(),kind,ident)
+        self.note(msg,not ok)
+        self._refresh_freeze_profile_ui(reload_combo=False)
+    def _activate_selected_freeze_profile(self):
+        pname=self._selected_fp_name()
+        prof=self.freeze_manager.get_profile(pname)
+        if prof is None:return
+        ok,msg=self.freeze_manager.activate_profile(pname)
+        if ok and prof.power_mode in ('performance','balanced','power-saver') and self.capable and not self.active() and not self.job:
+            avail=self.data.get('profiles') or []
+            if prof.power_mode in avail and self.data.get('profile')!=prof.power_mode:
+                if prof.power_mode!='performance' or not self.performance_block():
+                    self.request(['profile',prof.power_mode])
+        self.note(msg,not ok)
+        if self.telemetry_worker is not None:self.telemetry_worker.wake()
+        self._refresh_freeze_profile_ui(reload_combo=False)
+    def _deactivate_freeze_profile(self):
+        ok,msg=self.freeze_manager.deactivate_all()
+        self.note(msg,not ok)
+        if self.telemetry_worker is not None:self.telemetry_worker.wake()
+        self._refresh_freeze_profile_ui(reload_combo=False)
     def power_summary(self)->str:
         prof=mode_name(self.data.get('profile')) if self.data else '—'
         ac=self.data.get('ac') if self.data else None
@@ -568,7 +874,8 @@ class Utilities(QMainWindow):
                 self._refresh_overview_gpu_from_snapshot(snapshot.gpu)
         self._update_alert_badge()
         idx=self.stack.currentIndex()
-        if idx>=3:self._refresh_extended_tab(idx)
+        if idx==2:self._refresh_freeze_profile_ui(reload_combo=False)
+        elif idx>=3:self._refresh_extended_tab(idx)
         if self.hud_overlay is not None and self.hud_overlay.isVisible():
             self.hud_overlay.update_telemetry(snapshot,self.telemetry_history)
     def _update_overview_io(self,snapshot):
@@ -609,7 +916,12 @@ class Utilities(QMainWindow):
         elif idx==6:self.network_tab.update_data(snap,self.telemetry_history)
         elif idx==7:self.processes_tab.update_data(self.latest_processes,self.process_history)
         elif idx==8:
-            self.alerts_tab.update_data(snap,self.alert_engine)
+            self.alerts_tab.update_data(
+                snap,
+                self.alert_engine,
+                processes=self.latest_processes,
+                power_profile=self.data.get('profile') if self.data else None,
+            )
             self._update_alert_badge()
         elif idx==9:
             self.ai_tab.update_data(
@@ -753,7 +1065,9 @@ class Utilities(QMainWindow):
             self.telemetry_worker.fast_processes=(i in (7,9))
             if i in (7,9) and not self.latest_processes:self.telemetry_worker.wake()
         if i==1:self.populate()
-        elif i==2:self.update_profiles()
+        elif i==2:
+            self.update_profiles()
+            self._refresh_freeze_profile_ui(reload_combo=False)
         elif i>=3:self._refresh_extended_tab(i)
         self.update_controls()
     def filter_focus(self):
@@ -834,6 +1148,7 @@ class Utilities(QMainWindow):
             widget.setIcon(sym(key,c[col],sz));widget.setIconSize(QSize(sz,sz))
         for card in self.cards:card.theme(c)
         for tab in getattr(self,'extended_tabs',()):tab.apply_theme(c)
+        if hasattr(self,'fp_status_badge'):self._refresh_freeze_profile_ui(reload_combo=False)
         if self.hud_overlay is not None:self.hud_overlay.apply_theme(c)
         self._update_alert_badge()
         self.update_controls()
@@ -1051,6 +1366,8 @@ class Utilities(QMainWindow):
         self.save_btn.setEnabled(enabled);self.describe_profile()
         self.restore_btn.setVisible(active or self.owns);self.restore_btn.setEnabled(not busy)
         self.apply.setVisible(not active and not self.owns);self.apply.setEnabled(False)
+        if hasattr(self,'bar'):
+            self.bar.setVisible(self.stack.currentIndex() in (0,1,2) or active or self.owns)
         self.ref.setEnabled(not busy and not self.poll_job)
         self.busy.setVisible(busy or (self.poll_job is not None and not self.data))
         if active:
@@ -1257,6 +1574,9 @@ class Utilities(QMainWindow):
         self.exit_ok=True;self.close()
     def _cleanup_aux_windows(self):
         self.stop_telemetry_worker()
+        if self.auto_telemetry and hasattr(self,'freeze_manager'):
+            try:self.freeze_manager.deactivate_all()
+            except Exception:pass
         if hasattr(self,'ai_tab') and hasattr(self.ai_tab,'shutdown_workers'):
             try:self.ai_tab.shutdown_workers()
             except Exception:pass
@@ -1281,7 +1601,10 @@ def main():
     window=Utilities()
     if app.primaryScreen():
         size=app.primaryScreen().availableGeometry()
-        window.resize(min(window.width(),size.width()-28),min(window.height(),size.height()-60))
+        target_w=min(window.width(),max(660,size.width()-28))
+        target_h=min(window.height(),max(535,size.height()-56))
+        window.resize(target_w,target_h)
+        window.move(size.x()+max(0,(size.width()-target_w)//2),size.y()+max(0,(size.height()-target_h)//2))
     window.show()
     return app.exec()
 

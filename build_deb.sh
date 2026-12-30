@@ -4,7 +4,7 @@ set -euo pipefail
 umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.2.0}"
 if [ -d "${SCRIPT_DIR}/releases/20261229-1" ]; then
   DEFAULT_SRC="${SCRIPT_DIR}/releases/20261229-1"
 else
@@ -86,7 +86,7 @@ case "$action" in
     exec /usr/bin/python3 -B "${APP_DIR}/utilities_hud.py" "$@"
     ;;
   --version|-V)
-    printf 'DEV UTILITIES 1.1.0 (Debian/Ubuntu Package)\n'
+    printf 'DEV UTILITIES 1.2.0 (Debian/Ubuntu Package)\n'
     exit 0
     ;;
   --help|-h)
