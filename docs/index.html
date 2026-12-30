@@ -7,7 +7,9 @@
   <meta name="description" content="Download DEV UTILITIES v1.2.0 for Linux (Universal x86_64 AppImage or Debian/Ubuntu .deb). Sortable process manager with right-click Studio/Gamer/Developer freeze profiles, deep hardware/fan/thermal/service failure-risk diagnostics, glass HUD, and local Ollama + Hugging Face GGUF AI.">
   <link rel="icon" type="image/svg+xml" href="./dev-utilities.svg">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./simulator.css">
   <script defer src="./app.js"></script>
+  <script defer src="./simulator.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -27,6 +29,9 @@
         <a href="#verify">SHA-256</a>
       </nav>
       <div class="topbar-actions">
+        <button class="btn-outlined nav-dl" type="button" data-open-simulator data-tour-step="0" title="Open full interactive DEV UTILITIES walkthrough simulation">
+          ▶ Try Live Simulator
+        </button>
         <button id="theme-toggle" class="btn-soft" type="button" title="Switch dark or light DEV APPS theme" aria-label="Switch dark or light theme">
           <span id="theme-icon" aria-hidden="true">☀</span>
           <span id="theme-label">Light</span>
@@ -144,10 +149,18 @@ dev-utilities</code></pre>
       <figure class="preview-panel panel">
         <div class="preview-bar">
           <span class="dot mint"></span>
-          <span class="preview-caption">DEV UTILITIES · Live Flicker-Free Desktop Interface</span>
+          <span class="preview-caption">DEV UTILITIES · Click Image Below to Expand &amp; Interact Live</span>
+          <button class="btn-soft" type="button" style="padding:3px 9px;font-size:11.5px;" data-open-simulator data-tour-step="0">▶ Expand Walkthrough</button>
           <span class="preview-mode-tag" id="preview-mode-tag">Dark Theme</span>
         </div>
-        <img id="preview-img" src="./preview-dark.png" alt="DEV UTILITIES live overview interface screenshot" width="1190" height="809">
+        <div class="preview-trigger" role="button" tabindex="0" data-open-simulator data-tour-step="0" aria-label="Click to expand and interact with the live DEV UTILITIES walkthrough simulation">
+          <img id="preview-img" src="./preview-dark.png" alt="DEV UTILITIES live overview interface — click to expand interactive simulator" width="1190" height="809">
+          <div class="preview-expand-overlay">
+            <span class="preview-launch-pill">
+              <span>▶ Click Image to Expand &amp; Interact With Live App Simulation (8-Step Guided Tour)</span>
+            </span>
+          </div>
+        </div>
       </figure>
     </section>
 
